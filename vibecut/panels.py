@@ -6,7 +6,7 @@ from . import joints
 
 
 class VIBECUT_PT_cutter(bpy.types.Panel):
-    bl_label       = "Ring Cutter v1.0.0.38"
+    bl_label       = "Ring Cutter v1.0.0.39"
     bl_idname      = "VIBECUT_PT_cutter"
     bl_space_type  = 'VIEW_3D'
     bl_region_type = 'UI'

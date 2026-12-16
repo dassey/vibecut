@@ -8,6 +8,7 @@ import vibecut
 vibecut.register()
 cc = vibecut.click_collapse
 os.makedirs(os.path.join(HERE, "output"), exist_ok=True)
+bpy.context.preferences.filepaths.temporary_directory = os.path.join(HERE, "output")
 OUT = os.path.join(HERE, "output", "gui_click_collapse.log")
 log = open(OUT, "w")
 fails = []

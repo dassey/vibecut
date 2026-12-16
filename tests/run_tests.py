@@ -30,6 +30,7 @@ tl = _load("vibecut_tools_test", os.path.join(PKG, "tools.py"))
 cc = _load("vibecut_click_collapse_test",
            os.path.join(PKG, "click_collapse.py"))
 hg = _load("vibecut_hinge_test", os.path.join(PKG, "hinge.py"))
+ms = _load("vibecut_measure_test", os.path.join(PKG, "measure.py"))
 
 
 def wipe_scene():
@@ -1539,6 +1540,340 @@ def run_hinge_cases(results):
     sys.stdout.flush()
 
 
+def _ms_box(name, size, loc=(0, 0, 0)):
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.scale(bm, vec=Vector(size), verts=bm.verts)
+    bmesh.ops.translate(bm, vec=Vector(loc), verts=bm.verts)
+    return _ms_obj(name, bm)
+
+
+def _ms_cyl(name, radius, depth, loc=(0, 0, 0), axis='Z', segments=48):
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, segments=segments,
+                          radius1=radius, radius2=radius, depth=depth)
+    if axis == 'X':
+        bmesh.ops.rotate(bm, verts=bm.verts,
+                         matrix=Matrix.Rotation(math.radians(90), 3, 'Y'))
+    bmesh.ops.translate(bm, vec=Vector(loc), verts=bm.verts)
+    return _ms_obj(name, bm)
+
+
+def _ms_obj(name, bm):
+    me = bpy.data.meshes.new(name)
+    bm.to_mesh(me)
+    bm.free()
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def _ms_bool(ob, cutters, op='DIFFERENCE'):
+    for i, c in enumerate(cutters):
+        m = ob.modifiers.new("b%d" % i, 'BOOLEAN')
+        m.operation = op
+        m.solver = 'EXACT'
+        m.object = c
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+    ob.modifiers.clear()
+    ob.data = me
+    for c in cutters:
+        bpy.data.objects.remove(c)
+    bpy.context.view_layer.update()
+    return ob
+
+
+def _ms_feats(res, kind=None, shape=None):
+    return [f for _, fs in res["groups"] for f in fs
+            if (kind is None or f["kind"] == kind)
+            and (shape is None or f["shape"] == shape)]
+
+
+def _ms_near(fails, what, got, want, tol=0.03):
+    if got is None or abs(got - want) > tol:
+        fails.append("%s = %s (want %s)" % (what, got, want))
+
+
+def _case_ms_window_cube():
+    ob = _ms_box("cube", (25, 25, 25))
+    ob = _ms_bool(ob, [_ms_box("cx", (40, 14, 14)), _ms_box("cy", (14, 40, 14)),
+                       _ms_box("cz", (14, 14, 40))])
+    ob.rotation_euler = (0.0, math.radians(45.0), 0.0)
+    ob.location = (212.8, 149.5, 14.85)
+    bpy.context.view_layer.update()
+    md = ms.mesh_data_from_object(ob)
+    res = ms.measure_mesh(md)
+    out = res["outside"]
+    fails = []
+    diag = 25 * math.sqrt(2)
+    for got, want, ax in zip(out["aabb"], (diag, 25, diag), "XYZ"):
+        _ms_near(fails, "as-it-sits " + ax, got, want)
+    if out["true"] is None:
+        fails.append("no turned-straight size for a rotated cube")
+    else:
+        for got in out["true"]:
+            _ms_near(fails, "turned-straight side", got, 25.0)
+    holes = _ms_feats(res, "hole", "rect")
+    if len(holes) != 6:
+        fails.append("%d openings (want 6)" % len(holes))
+    for f in holes:
+        _ms_near(fails, "opening w", f["w"], 14.0)
+        _ms_near(fails, "opening h", f["h"], 14.0)
+        _ms_near(fails, "walls", f["walls"], 5.5)
+        if not f["through"]:
+            fails.append("an opening does not read as going through")
+    if len(res["groups"]) != 1:
+        fails.append("%d groups (want 1): %s"
+                     % (len(res["groups"]), res["lines"]))
+    return fails, {"lines": res["lines"]}
+
+
+def _case_ms_plate():
+    ob = _ms_box("plate", (40, 30, 5), (0, 0, 2.5))
+    ob = _ms_bool(ob, [_ms_cyl("hole", 3.0, 20, (-10, 0, 0)),
+                       _ms_box("pocket", (10, 8, 4), (8, 3, 5))])
+    md = ms.mesh_data_from_object(ob)
+    res = ms.measure_mesh(md)
+    fails = []
+    for got, want in zip(res["outside"]["aabb"], (40, 30, 5)):
+        _ms_near(fails, "outside", got, want)
+    if res["outside"]["true"] is not None:
+        fails.append("turned-straight size given for a straight part")
+    feats = _ms_feats(res)
+    rounds = [f for f in feats if f["shape"] == "round"]
+    pockets = [f for f in feats if f["kind"] == "pocket"]
+    if len(feats) != 2 or len(rounds) != 1 or len(pockets) != 1:
+        fails.append("features: %s" % res["lines"])
+    for f in rounds:
+        _ms_near(fails, "hole Ø", f["w"], 6.0, 0.05)
+        _ms_near(fails, "hole length", f["walls"], 5.0)
+        if not f["through"]:
+            fails.append("round hole not through")
+    for f in pockets:
+        _ms_near(fails, "pocket w", f["w"], 10.0)
+        _ms_near(fails, "pocket h", f["h"], 8.0)
+        _ms_near(fails, "pocket depth", f["depth"], 2.0)
+    p = np.array([13.0, 3.0, 4.0]) - md.offset
+    gap, wall = ms.probe_point(md, p, (-1.0, 0.0, 0.0))
+    _ms_near(fails, "probe gap", gap, 10.0)
+    _ms_near(fails, "probe wall", wall, 7.0)
+    hov = ms.probe_hover(md, (8.0, 3.0, 4.0), (1.0, 0.0, 0.0), 1.0)
+    if hov is None:
+        fails.append("probe_hover missed the pocket wall")
+    else:
+        _ms_near(fails, "hover gap", hov["mm"][0], 10.0)
+        _ms_near(fails, "hover wall", hov["mm"][1], 7.0)
+    return fails, {"lines": res["lines"]}
+
+
+def _case_ms_stepped():
+    ob = _ms_box("block", (30, 30, 7.8), (0, 0, 3.9))
+    ob = _ms_bool(ob, [_ms_box("seat", (16.6, 16.6, 5.6), (0, 0, 7.8)),
+                       _ms_box("hole", (14, 14, 30))])
+    md = ms.mesh_data_from_object(ob)
+    res = ms.measure_mesh(md)
+    feats = _ms_feats(res)
+    fails = []
+    seats = [f for f in feats if f["kind"] == "pocket"]
+    holes = [f for f in feats if f["kind"] == "hole"]
+    if len(feats) != 2 or len(seats) != 1 or len(holes) != 1:
+        fails.append("features: %s" % res["lines"])
+    for f in seats:
+        _ms_near(fails, "seat w", f["w"], 16.6)
+        _ms_near(fails, "seat depth", f["depth"], 2.8)
+        if "middle" not in f["note"]:
+            fails.append("seat does not say it opens further in the middle")
+    for f in holes:
+        _ms_near(fails, "hole w", f["w"], 14.0)
+        _ms_near(fails, "hole walls", f["walls"], 5.0)
+        if not f["through"]:
+            fails.append("hole not through")
+    return fails, {"lines": res["lines"]}
+
+
+def _case_ms_chamfer_post():
+    ob = _ms_box("plate", (40, 30, 4), (0, 0, 2))
+    bm = bmesh.new()
+    bmesh.ops.create_cone(bm, cap_ends=True, segments=48, radius1=5.0,
+                          radius2=6.0, depth=1.0)
+    bmesh.ops.translate(bm, vec=Vector((10, 0, 3.5)), verts=bm.verts)
+    sink = _ms_obj("sink", bm)
+    ob = _ms_bool(ob, [_ms_cyl("hole", 5.0, 20, (10, 0, 0)), sink])
+    ob = _ms_bool(ob, [_ms_cyl("post", 4.0, 8, (-10, 0, 6))], 'UNION')
+    md = ms.mesh_data_from_object(ob)
+    res = ms.measure_mesh(md)
+    fails = []
+    posts = _ms_feats(res, "raised")
+    holes = [f for f in _ms_feats(res) if f["kind"] != "raised"]
+    if len(posts) != 1 or len(holes) != 1:
+        fails.append("features: %s" % res["lines"])
+    for f in posts:
+        _ms_near(fails, "post Ø", f["w"], 8.0, 0.05)
+        _ms_near(fails, "post height", f["depth"], 6.0)
+    for f in holes:
+        _ms_near(fails, "hole Ø", f["w"], 10.0, 0.06)
+        if not f["through"]:
+            fails.append("countersunk hole not through")
+        if not f["mouth"] or abs(f["mouth"][0] - 12.0) > 0.06:
+            fails.append("countersink mouth = %s (want 12)" % (f["mouth"],))
+    return fails, {"lines": res["lines"]}
+
+
+def _case_ms_drilled_ball():
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=24, radius=15.0)
+    ob = _ms_bool(_ms_obj("ball", bm), [_ms_cyl("drill", 3.0, 60, axis='X')])
+    md = ms.mesh_data_from_object(ob)
+    res = ms.measure_mesh(md)
+    fails = []
+    if res["outside"]["true"] is not None:
+        fails.append("turned-straight size given for a ball")
+    feats = _ms_feats(res)
+    if len(feats) != 1 or feats[0]["shape"] != "round":
+        fails.append("features: %s" % res["lines"])
+    for f in feats:
+        _ms_near(fails, "hole Ø", f["w"], 6.0, 0.06)
+        if not f["through"]:
+            fails.append("drilled hole not through")
+    return fails, {"lines": res["lines"]}
+
+
+def _case_ms_slot():
+    ob = _ms_box("block", (20, 30, 10), (0, 0, 5))
+    ob = _ms_bool(ob, [_ms_box("slot", (6, 40, 8), (0, 0, 8))])
+    md = ms.mesh_data_from_object(ob)
+    res = ms.measure_mesh(md)
+    gaps = _ms_feats(res, shape="gap")
+    fails = []
+    if len(gaps) != 1 or len(_ms_feats(res)) != 1:
+        fails.append("features: %s" % res["lines"])
+    for f in gaps:
+        _ms_near(fails, "slot width", f["w"], 6.0)
+    return fails, {"lines": res["lines"]}
+
+
+def _ms_select(ob, verts=(), polys=()):
+    me = ob.data
+    for v in me.vertices:
+        v.select = v.index in verts
+    for e in me.edges:
+        e.select = False
+    for p in me.polygons:
+        p.select = p.index in polys
+        if p.select:
+            for vi in p.vertices:
+                me.vertices[vi].select = True
+
+
+def _case_ms_selection():
+    fails = []
+    ob = _ms_box("box", (30, 20, 10), (100, 50, 5))
+    me = ob.data
+    co = [tuple(round(c) for c in v.co) for v in me.vertices]
+    a = co.index((85, 40, 0))
+    b = co.index((115, 60, 10))
+    _ms_select(ob, verts=(a, b))
+    lines, segs, labels = ms.measure_selection(ob)
+    want = math.sqrt(30 ** 2 + 20 ** 2 + 10 ** 2)
+    if "Distance: %s mm" % ms.fmt(want) not in lines:
+        fails.append("2 points: %s" % lines)
+    top = [p.index for p in me.polygons if p.normal.z > 0.9]
+    bot = [p.index for p in me.polygons if p.normal.z < -0.9]
+    _ms_select(ob, polys=top + bot)
+    lines, segs, labels = ms.measure_selection(ob)
+    if "Distance apart: 10.0 mm" not in lines:
+        fails.append("2 faces: %s" % lines)
+    side = [p.index for p in me.polygons if p.normal.x > 0.9]
+    _ms_select(ob, polys=top + side)
+    lines, segs, labels = ms.measure_selection(ob)
+    if "Angle between them: 90.0°" not in lines:
+        fails.append("2 angled faces: %s" % lines)
+    wipe_scene()
+    ob = _ms_box("plate", (40, 30, 5), (0, 0, 2.5))
+    ob = _ms_bool(ob, [_ms_box("pocket", (10, 8, 4), (8, 3, 5))])
+    me = ob.data
+    wall = [p.index for p in me.polygons
+            if p.normal.x < -0.9 and abs(p.center.x - 13.0) < 0.01]
+    _ms_select(ob, polys=wall)
+    lines, segs, labels = ms.measure_selection(ob)
+    for want in ("Size: 8.0 × 2.0 mm", "Facing surface: 10.0 mm away",
+                 "Material behind: 7.0 mm thick"):
+        if want not in lines:
+            fails.append("1 face: missing '%s' in %s" % (want, lines))
+    _ms_select(ob)
+    try:
+        ms.measure_selection(ob)
+        fails.append("empty selection did not raise")
+    except ValueError:
+        pass
+    return fails, {}
+
+
+def _case_ms_units_text():
+    fails = []
+    for x, want in ((14.0, "14.0"), (13.954, "13.95"), (0.5, "0.5"),
+                    (5.996, "6.0")):
+        if ms.fmt(x) != want:
+            fails.append("fmt(%s) = %s (want %s)" % (x, ms.fmt(x), want))
+    S = bpy.context.scene
+    us = S.unit_settings
+    keep = (us.system, us.scale_length)
+    for system, scale, want in (('METRIC', 1.0, 1.0), ('METRIC', 0.001, 1.0),
+                                ('METRIC', 0.01, 10.0), ('NONE', 0.001, 1.0)):
+        us.system, us.scale_length = system, scale
+        if abs(ms.mm_per_unit(S) - want) > 1e-9:
+            fails.append("mm_per_unit(%s, %s) = %s" % (system, scale,
+                                                       ms.mm_per_unit(S)))
+    us.system, us.scale_length = keep
+    ang = np.linspace(0, 2 * math.pi, 33)[:-1]
+    circle = np.c_[np.cos(ang), np.sin(ang)] * 4.0
+    a6 = np.linspace(0, 2 * math.pi, 7)[:-1]
+    hexa = np.c_[np.cos(a6), np.sin(a6)] * 5.0
+    rect = np.array([[0, 0], [12, 0], [12, 5], [0, 5]], float)
+    ell = np.array([[0, 0], [10, 0], [10, 4], [4, 4], [4, 10], [0, 10]], float)
+    for name, P, kind, w in (("circle", circle, "round", 8.0),
+                             ("hexagon", hexa, "poly", 10.0),
+                             ("rectangle", rect, "rect", 12.0),
+                             ("L shape", ell, "shape", 10.0)):
+        sh = ms.classify_shape(P)
+        if sh["kind"] != kind or abs(sh["w"] - w) > 0.02:
+            fails.append("%s read as %s, w %.3f" % (name, sh["kind"], sh["w"]))
+    sh = ms.classify_shape(hexa)
+    if abs(sh["h"] - 5.0 * math.sqrt(3)) > 0.02:
+        fails.append("hexagon across flats = %.3f" % sh["h"])
+    return fails, {}
+
+
+MEASURE_CASES = [
+    ("measure_window_cube", _case_ms_window_cube),
+    ("measure_plate", _case_ms_plate),
+    ("measure_stepped", _case_ms_stepped),
+    ("measure_chamfer_post", _case_ms_chamfer_post),
+    ("measure_drilled_ball", _case_ms_drilled_ball),
+    ("measure_slot", _case_ms_slot),
+    ("measure_selection", _case_ms_selection),
+    ("measure_units_text", _case_ms_units_text),
+]
+
+
+def run_measure_cases(results):
+    for name, fn in MEASURE_CASES:
+        wipe_scene()
+        entry = {"case": name}
+        try:
+            fails, extra = fn()
+            entry.update({"ok": not fails, "failures": fails})
+            entry.update(extra)
+        except Exception as e:
+            entry.update({"ok": False, "failures": ["EXCEPTION: %s" % e],
+                          "traceback": traceback.format_exc()[-1800:]})
+        results.append(entry)
+        print("CASE_RESULT " + json.dumps(entry, default=str))
+        sys.stdout.flush()
+
+
 def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     results = []
@@ -1548,6 +1883,8 @@ def main():
         run_tool_cases(results)
     elif os.environ.get("VC_ONLY") == "color":
         run_color_shell_case(results)
+    elif os.environ.get("VC_ONLY") == "measure":
+        run_measure_cases(results)
     else:
         _run_all(results)
     _finish(results)
@@ -1568,6 +1905,7 @@ def _run_all(results):
     run_inverted_normals_case(results)
     run_clear_cases(results)
     run_tool_cases(results)
+    run_measure_cases(results)
     run_big_organic_case(results)
     run_hinge_cases(results)
 
