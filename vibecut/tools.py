@@ -1,5 +1,6 @@
 import heapq
 import math
+import os
 
 import bpy
 import bmesh
@@ -936,6 +937,38 @@ class VibeCutToolProps(bpy.types.PropertyGroup):
         name="Min Wall (mm)", default=1.2, min=0.2, max=10.0,
         description="Walls thinner than this get selected (0.4 mm nozzle: "
         "2 lines = 0.84 mm, 1.2 is a safe minimum)")
+    bed_x: bpy.props.FloatProperty(
+        name="Bed X (mm)", default=256.0, min=50.0, max=1000.0,
+        description="Width of your printer's bed. Bambu A1 / P1 / X1: 256; "
+        "A1 mini: 180")
+    bed_y: bpy.props.FloatProperty(
+        name="Bed Y (mm)", default=256.0, min=50.0, max=1000.0,
+        description="Depth of your printer's bed")
+    layout_gap: bpy.props.FloatProperty(
+        name="Gap between Pieces (mm)", default=5.0, min=0.0, max=50.0,
+        description="Space left between two pieces on the bed, and half of "
+        "it to the edge of the bed")
+    layout_turn: bpy.props.BoolProperty(
+        name="Turn Best Side Down", default=True,
+        description="On: every piece is turned so a flat face lies on the "
+        "bed, as little as possible overhangs and it is not tall. Off: the "
+        "pieces keep the way they stand and are only put side by side")
+    export_dir: bpy.props.StringProperty(
+        name="Folder", subtype='DIR_PATH', default="",
+        description="Where the STL files go. Left empty: a new folder next "
+        "to the .blend file, or on the Desktop if the file was never saved")
+    export_on_bed: bpy.props.BoolProperty(
+        name="Sit Each on the Bed", default=True,
+        description="On: every file has its piece centred and resting on "
+        "the bed, ready to print by itself. Off: every piece stays where "
+        "it stands in the scene, so all files loaded together line up as "
+        "the whole model")
+    export_bodies: bpy.props.BoolProperty(
+        name="Loose Bodies Too", default=True,
+        description="An object made of several bodies that do not touch "
+        "(a kit that came as one object) gives one file per body. Bodies "
+        "that run into each other stay one file, a hollow inside stays "
+        "with its body, a crumb with the piece next to it")
     status: bpy.props.StringProperty(default="")
 
 
@@ -945,6 +978,561 @@ def _props(ctx):
 
 def _set_status(ctx, lines):
     _props(ctx).status = " | ".join(lines)
+
+
+EXPORT_MAX_BODIES = 200
+EXPORT_CRUMB = 0.02
+
+
+def mm_per_unit(scene):
+    us = scene.unit_settings
+    if us.system == 'NONE' or abs(us.scale_length - 1.0) < 1e-9:
+        return 1.0
+    return round(us.scale_length * 1000.0, 6)
+
+
+def world_triangles(ob, depsgraph=None):
+    dg = depsgraph or bpy.context.evaluated_depsgraph_get()
+    ev = ob.evaluated_get(dg)
+    me = ev.to_mesh()
+    try:
+        n = len(me.vertices)
+        co = np.empty(n * 3, dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        me.calc_loop_triangles()
+        m = len(me.loop_triangles)
+        tri = np.empty(m * 3, dtype=np.int32)
+        me.loop_triangles.foreach_get("vertices", tri)
+    finally:
+        ev.to_mesh_clear()
+    mw = np.array(ob.matrix_world, dtype=np.float64)
+    co = co.reshape(n, 3).astype(np.float64) @ mw[:3, :3].T + mw[:3, 3]
+    tri = tri.reshape(m, 3).astype(np.int64)
+    if np.linalg.det(mw[:3, :3]) < 0:
+        tri = tri[:, ::-1].copy()
+    return co, tri
+
+
+def _welded(co, tri):
+    if not len(co):
+        return tri, 0
+    size = float((co.max(0) - co.min(0)).max()) or 1.0
+    key = np.round(co / (size * 1e-6)).astype(np.int64)
+    _, inv = np.unique(key, axis=0, return_inverse=True)
+    inv = inv.reshape(-1)
+    return inv[tri], int(inv.max()) + 1
+
+
+def _body_of_triangles(tri, nv):
+    parent = np.arange(nv, dtype=np.int64)
+    e = np.concatenate([tri[:, [0, 1]], tri[:, [1, 2]]])
+    while True:
+        ra, rb = parent[e[:, 0]], parent[e[:, 1]]
+        lo, hi = np.minimum(ra, rb), np.maximum(ra, rb)
+        m = lo != hi
+        if not m.any():
+            break
+        np.minimum.at(parent, hi[m], lo[m])
+        while True:
+            pp = parent[parent]
+            if np.array_equal(pp, parent):
+                break
+            parent = pp
+    _, body = np.unique(parent[tri[:, 0]], return_inverse=True)
+    return body.reshape(-1)
+
+
+def _volume(co, tri):
+    v = co[tri]
+    return float(np.einsum("ij,ij->i", v[:, 0], np.cross(v[:, 1], v[:, 2])).sum() / 6.0)
+
+
+def _open_edge_count(tri):
+    tri = tri[(tri[:, 0] != tri[:, 1]) & (tri[:, 1] != tri[:, 2]) & (tri[:, 2] != tri[:, 0])]
+    e = np.concatenate([tri[:, [0, 1]], tri[:, [1, 2]], tri[:, [2, 0]]])
+    e.sort(axis=1)
+    e = e[e[:, 0] != e[:, 1]]
+    if not len(e):
+        return 0
+    _, cnt = np.unique(e, axis=0, return_counts=True)
+    return int((cnt != 2).sum())
+
+
+def split_bodies(co, tri, max_bodies=EXPORT_MAX_BODIES):
+    wt, nv = _welded(co, tri)
+    body = _body_of_triangles(wt, nv)
+    n = int(body.max()) + 1 if len(body) else 0
+    if n <= 1:
+        return [tri], ""
+    if n > max_bodies:
+        return [tri], "%d loose bodies: kept as one file (run Prep New Model first)" % n
+    sets = [np.flatnonzero(body == k) for k in range(n)]
+    vol = np.array([_volume(co, tri[ix]) for ix in sets])
+    if vol.sum() < 0:
+        vol = -vol
+    lo = np.array([co[tri[ix]].reshape(-1, 3).min(0) for ix in sets])
+    hi = np.array([co[tri[ix]].reshape(-1, 3).max(0) for ix in sets])
+    home = list(range(n))
+    solid = [k for k in range(n) if vol[k] > 0]
+    for k in range(n):
+        if vol[k] >= 0:
+            continue
+        around = [j for j in solid
+                  if (lo[j] <= lo[k]).all() and (hi[j] >= hi[k]).all()]
+        if around:
+            home[k] = min(around, key=lambda j: vol[j])
+    whole = float(np.linalg.norm(hi.max(0) - lo.min(0)))
+    span = np.linalg.norm(hi - lo, axis=1)
+    roots = sorted({home[k] for k in range(n)})
+    real = [k for k in roots if span[k] >= EXPORT_CRUMB * whole]
+    crumbs = [k for k in roots if span[k] < EXPORT_CRUMB * whole]
+    note = ""
+    if real and crumbs:
+        for k in crumbs:
+            gap = [float(np.linalg.norm(np.maximum(0.0, np.maximum(lo[k] - hi[j], lo[j] - hi[k]))))
+                   for j in real]
+            to = real[int(np.argmin(gap))]
+            for i in range(n):
+                if home[i] == k:
+                    home[i] = to
+        note = "%d crumb%s kept with the piece next to %s" % (
+            len(crumbs), "" if len(crumbs) == 1 else "s", "it" if len(crumbs) == 1 else "them")
+    groups = {}
+    for k in range(n):
+        groups.setdefault(home[k], []).append(sets[k])
+    if len(groups) == 1:
+        return [tri], note
+    keys = list(groups)
+    gt = {k: tri[np.concatenate(groups[k])] for k in keys}
+    glo = {k: co[gt[k]].reshape(-1, 3).min(0) for k in keys}
+    ghi = {k: co[gt[k]].reshape(-1, 3).max(0) for k in keys}
+    boss = {k: k for k in keys}
+
+    def find(x):
+        while boss[x] != x:
+            boss[x] = boss[boss[x]]
+            x = boss[x]
+        return x
+
+    trees = {}
+
+    def tree(k):
+        if k not in trees:
+            used, inv = np.unique(gt[k], return_inverse=True)
+            trees[k] = BVHTree.FromPolygons(co[used].tolist(),
+                                            inv.reshape(-1, 3).tolist())
+        return trees[k]
+
+    for i, ka in enumerate(keys):
+        for kb in keys[i + 1:]:
+            if find(ka) == find(kb):
+                continue
+            if (glo[ka] > ghi[kb]).any() or (glo[kb] > ghi[ka]).any():
+                continue
+            if tree(ka).overlap(tree(kb)):
+                boss[find(ka)] = find(kb)
+    merged = {}
+    for k in keys:
+        merged.setdefault(find(k), []).extend(groups[k])
+    groups = merged
+    if len(groups) == 1:
+        return [tri], note
+    out = [tri[np.concatenate(g)] for g in groups.values()]
+    out.sort(key=lambda t: -float(np.linalg.norm(np.ptp(co[t].reshape(-1, 3), axis=0))))
+    return out, note
+
+
+def write_stl(path, tris_xyz):
+    v = np.asarray(tris_xyz, dtype=np.float32)
+    nrm = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+    nrm /= np.maximum(np.linalg.norm(nrm, axis=1), 1e-20)[:, None]
+    rec = np.zeros(len(v), dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
+    rec["n"] = nrm
+    rec["v"] = v
+    with open(path, "wb") as f:
+        f.write(b"VibeCut".ljust(80, b" "))
+        f.write(np.uint32(len(v)).tobytes())
+        f.write(rec.tobytes())
+
+
+def _safe_name(name):
+    out = "".join(c if c.isalnum() or c in "-_ " else "_" for c in name).strip()
+    return out or "piece"
+
+
+def export_stls(objects, folder, scene, on_bed=True, bodies=True):
+    os.makedirs(folder, exist_ok=True)
+    mm = mm_per_unit(scene)
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    out, used = [], set()
+    for ob in objects:
+        co, tri = world_triangles(ob, dg)
+        if not len(tri):
+            continue
+        co = co * mm
+        parts, note = split_bodies(co, tri) if bodies else ([tri], "")
+        base = _safe_name(ob.name)
+        for i, t in enumerate(parts):
+            name = base if len(parts) == 1 else "%s_part_%02d_of_%02d" % (base, i + 1, len(parts))
+            stem, k = name, 2
+            while name.lower() in used:
+                name = "%s_%d" % (stem, k)
+                k += 1
+            used.add(name.lower())
+            v = co[t]
+            if _volume(co, t) < 0:
+                v = v[:, ::-1]
+            if on_bed:
+                flat = v.reshape(-1, 3)
+                lo, hi = flat.min(0), flat.max(0)
+                v = v - np.array([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, lo[2]])
+            flat = v.reshape(-1, 3)
+            path = os.path.join(folder, name + ".stl")
+            write_stl(path, v)
+            holes = _open_edge_count(t)
+            if holes:
+                holes = min(holes, _open_edge_count(_welded(co, t)[0]))
+            out.append(dict(file=path, name=name, object=ob.name,
+                            size=[float(x) for x in flat.max(0) - flat.min(0)],
+                            tris=int(len(t)), open_edges=holes, note=note))
+    return out
+
+
+def export_candidates(ctx):
+    obs = [o for o in ctx.selected_objects if o.type == 'MESH']
+    if not obs:
+        obs = [o for o in ctx.view_layer.objects if o.type == 'MESH' and o.visible_get()]
+    return sorted(obs, key=lambda o: o.name)
+
+
+def default_export_folder(objects):
+    if bpy.data.filepath:
+        base = os.path.dirname(bpy.data.filepath)
+        name = os.path.splitext(os.path.basename(bpy.data.filepath))[0]
+    else:
+        base = os.path.join(os.path.expanduser("~"), "Desktop")
+        name = objects[0].name if objects else "model"
+    return os.path.join(base, _safe_name(name) + "_stl")
+
+
+LAYOUT_PROP = "vc_layout_from"
+LAYOUT_COLL = "VibeCut Print Layout"
+LAYOUT_OVERHANG = 0.7071
+LAYOUT_FLAT = 0.94
+LAYOUT_NEAR_BED = 0.3
+LAYOUT_HEIGHT = 0.15
+LAYOUT_SLENDER = 0.1
+LAYOUT_SLENDER_FROM = 2.0
+LAYOUT_SUPPORT_SHARE = 0.05
+LAYOUT_REST_SHARE = 0.02
+LAYOUT_PLATE_SPACE = 40.0
+
+
+def _normals_areas(co, tri):
+    v = co[tri]
+    n = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+    ln = np.linalg.norm(n, axis=1)
+    return n / np.maximum(ln, 1e-20)[:, None], ln * 0.5
+
+
+def _main_directions(n, a, keep=16):
+    key = np.round(n * 12.0).astype(np.int64) + 16
+    code = key[:, 0] * 1024 + key[:, 1] * 32 + key[:, 2]
+    _, inv = np.unique(code, return_inverse=True)
+    inv = inv.reshape(-1)
+    area = np.bincount(inv, weights=a)
+    mean = np.stack([np.bincount(inv, weights=n[:, i] * a) for i in range(3)], axis=1)
+    out = []
+    for k in np.argsort(-area)[:keep]:
+        ln = np.linalg.norm(mean[k])
+        if ln > 1e-12 and area[k] > 0:
+            out.append(mean[k] / ln)
+    return out
+
+
+def _sphere_directions(count):
+    i = np.arange(count) + 0.5
+    z = 1.0 - 2.0 * i / count
+    r = np.sqrt(np.maximum(0.0, 1.0 - z * z))
+    t = i * (math.pi * (3.0 - math.sqrt(5.0)))
+    return np.stack([r * np.cos(t), r * np.sin(t), z], axis=1)
+
+
+def _extreme_points(P, dirs):
+    pick = set()
+    for i in range(0, len(dirs), 16):
+        pick.update(np.argmax(P @ dirs[i:i + 16].T, axis=0).tolist())
+    return P[sorted(pick)]
+
+
+def _hull_directions(P, keep=16):
+    if len(P) > 6000:
+        rng = np.random.default_rng(0)
+        P = np.concatenate([_extreme_points(P, _sphere_directions(600)),
+                            P[rng.choice(len(P), 4000, replace=False)]])
+    bm = bmesh.new()
+    try:
+        vs = [bm.verts.new(p) for p in P.tolist()]
+        bmesh.ops.convex_hull(bm, input=vs)
+        bm.normal_update()
+        mid = P.mean(0)
+        n, a = [], []
+        for f in bm.faces:
+            nn = np.array(f.normal)
+            if nn @ (np.array(f.calc_center_median()) - mid) < 0:
+                nn = -nn
+            n.append(nn)
+            a.append(f.calc_area())
+    except Exception:
+        return []
+    finally:
+        bm.free()
+    if not n:
+        return []
+    return _main_directions(np.array(n), np.array(a), keep)
+
+
+def _narrowest_footprint(pts, d):
+    e1 = np.cross(d, [1.0, 0.0, 0.0] if abs(d[0]) < 0.9 else [0.0, 1.0, 0.0])
+    e1 /= np.linalg.norm(e1)
+    e2 = np.cross(d, e1)
+    x, y = pts @ e1, pts @ e2
+    ang = np.radians(np.arange(0.0, 180.0, 5.0))
+    return float(np.ptp(np.outer(x, np.cos(ang)) + np.outer(y, np.sin(ang)), axis=0).min())
+
+
+def rate_down(P, tri, n, a, d, outer=None):
+    s = P @ d
+    bottom = float(s.max())
+    height = bottom - float(s.min())
+    nd = n @ d
+    near = s[tri].min(axis=1) > bottom - LAYOUT_NEAR_BED
+    contact = float(a[near & (nd > LAYOUT_FLAT)].sum())
+    over = float(a[(nd > LAYOUT_OVERHANG) & ~near].sum())
+    total = float(a.sum()) or 1.0
+    size = float(np.linalg.norm(P.max(0) - P.min(0))) or 1.0
+    narrow = _narrowest_footprint(P if outer is None else outer, d)
+    slender = min(height / max(narrow, 1e-9), 10.0)
+    return dict(cost=(over - contact) / total + LAYOUT_HEIGHT * height / size
+                + LAYOUT_SLENDER * max(0.0, slender - LAYOUT_SLENDER_FROM),
+                contact=contact, overhang=over, share=over / total, height=height)
+
+
+def best_down(P, tri, n=None, a=None):
+    if n is None:
+        n, a = _normals_areas(P, tri)
+    now = np.array([0.0, 0.0, -1.0])
+    cands = [now]
+    for d in (_main_directions(n, a) + _hull_directions(P)
+              + [np.array(v, dtype=np.float64) for v in
+                 ((0, 0, 1), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0))]):
+        if all(float(d @ c) < 0.999 for c in cands):
+            cands.append(d)
+    outer = _extreme_points(P, _sphere_directions(400)) if len(P) > 400 else P
+    best_d, best = now, rate_down(P, tri, n, a, now, outer)
+    for d in cands[1:]:
+        r = rate_down(P, tri, n, a, d, outer)
+        if r["cost"] < best["cost"] - 0.01:
+            best_d, best = d, r
+    return best_d, best
+
+
+def _turn_to_down(d):
+    d = d / max(float(np.linalg.norm(d)), 1e-12)
+    t = np.array([0.0, 0.0, -1.0])
+    v = np.cross(d, t)
+    s = float(np.linalg.norm(v))
+    c = float(d @ t)
+    if s < 1e-6:
+        return np.eye(3) if c > 0 else np.diag([1.0, -1.0, -1.0])
+    k = v / s
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.eye(3) + s * K + (1.0 - c) * (K @ K)
+
+
+def _turn_z(deg):
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+def _spin_for_footprint(xy):
+    ring = np.linspace(0.0, 2.0 * math.pi, 180, endpoint=False)
+    xy = _extreme_points(xy, np.stack([np.cos(ring), np.sin(ring)], axis=1))
+    best, best_area, best_wh = 0, None, None
+    for deg in range(0, 90):
+        c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+        w = float(np.ptp(xy[:, 0] * c - xy[:, 1] * s))
+        h = float(np.ptp(xy[:, 0] * s + xy[:, 1] * c))
+        if best_area is None or w * h < best_area * 0.999:
+            best, best_area, best_wh = deg, w * h, (w, h)
+    if best_wh[1] > best_wh[0] * 1.001:
+        best += 90
+    return best
+
+
+def pack_on_beds(sizes, bed, gap):
+    bw, bh = float(bed[0]), float(bed[1])
+    out = [None] * len(sizes)
+    fit, big = [], []
+    for i, (w, h) in enumerate(sizes):
+        if w + gap <= bw and h + gap <= bh:
+            fit.append((i, float(w), float(h), False))
+        elif h + gap <= bw and w + gap <= bh:
+            fit.append((i, float(h), float(w), True))
+        else:
+            big.append(i)
+    fit.sort(key=lambda t: (-t[2], -t[1]))
+    if fit:
+        want = math.sqrt(sum((w + gap) * (h + gap) for _i, w, h, _q in fit)) * 1.15
+        narrow = min(bw, max(want, max(w for _i, w, _h, _q in fit) + gap))
+        x = y = row = 0.0
+        for _i, w, h, _q in fit:
+            if x + w + gap > narrow:
+                y, x, row = y + row, 0.0, 0.0
+            x += w + gap
+            row = max(row, h + gap)
+        if y + row <= bh:
+            bw = narrow
+    plates, cur = [], None
+    for i, w, h, quarter in fit:
+        if cur is None or (cur["x"] + w + gap > bw and cur["y"] + cur["row"] + h + gap > bh):
+            cur = dict(x=0.0, y=0.0, row=0.0, items=[], w=0.0)
+            plates.append(cur)
+        elif cur["x"] + w + gap > bw:
+            cur["y"] += cur["row"]
+            cur["x"], cur["row"] = 0.0, 0.0
+        if cur["y"] + h + gap > bh:
+            cur = dict(x=0.0, y=0.0, row=0.0, items=[], w=0.0)
+            plates.append(cur)
+        cur["items"].append((i, cur["x"] + (w + gap) * 0.5, cur["y"] + (h + gap) * 0.5, quarter))
+        cur["x"] += w + gap
+        cur["row"] = max(cur["row"], h + gap)
+        cur["w"] = max(cur["w"], cur["x"])
+    for k, pl in enumerate(plates):
+        used_h = pl["y"] + pl["row"]
+        for i, x, y, quarter in pl["items"]:
+            out[i] = (k, x - pl["w"] * 0.5, y - used_h * 0.5, quarter, True)
+    for j, i in enumerate(big):
+        out[i] = (len(plates) + j, 0.0, 0.0, False, False)
+    return out
+
+
+def _layout_collection(create=False):
+    coll = bpy.data.collections.get(LAYOUT_COLL)
+    if coll is None and create:
+        coll = bpy.data.collections.new(LAYOUT_COLL)
+        bpy.context.scene.collection.children.link(coll)
+    return coll
+
+
+def _clear_bed_outlines():
+    coll = bpy.data.collections.get(LAYOUT_COLL)
+    if coll is None:
+        return
+    for ob in list(coll.objects):
+        me = ob.data
+        bpy.data.objects.remove(ob)
+        if me is not None and me.users == 0:
+            bpy.data.meshes.remove(me)
+    bpy.data.collections.remove(coll)
+
+
+def _draw_bed_outlines(count, bed, mm):
+    _clear_bed_outlines()
+    coll = _layout_collection(create=True)
+    bw, bh = bed[0] / mm, bed[1] / mm
+    for k in range(count):
+        cx = k * (bed[0] + LAYOUT_PLATE_SPACE) / mm
+        me = bpy.data.meshes.new("Print Bed")
+        me.from_pydata([(cx - bw / 2, -bh / 2, 0), (cx + bw / 2, -bh / 2, 0),
+                        (cx + bw / 2, bh / 2, 0), (cx - bw / 2, bh / 2, 0)],
+                       [(0, 1), (1, 2), (2, 3), (3, 0)], [])
+        ob = bpy.data.objects.new("Print Bed %d (%g x %g mm)" % (k + 1, bed[0], bed[1]), me)
+        coll.objects.link(ob)
+        ob.hide_select = True
+        ob.hide_render = True
+
+
+def layout_candidates(ctx, collection=""):
+    beds = bpy.data.collections.get(LAYOUT_COLL)
+    skip = set(beds.objects) if beds else set()
+    coll = bpy.data.collections.get(collection) if collection else None
+    if coll is not None:
+        obs = [o for o in coll.objects if o.type == 'MESH']
+    else:
+        obs = export_candidates(ctx)
+    return [o for o in obs if o not in skip and len(o.data.polygons)]
+
+
+def print_layout(objects, scene, bed=(256.0, 256.0), gap=5.0, turn=True):
+    mm = mm_per_unit(scene)
+    bpy.context.view_layer.update()
+    dg = bpy.context.evaluated_depsgraph_get()
+    items = []
+    for ob in objects:
+        co, tri = world_triangles(ob, dg)
+        if not len(tri):
+            continue
+        P = co * mm
+        n, a = _normals_areas(P, tri)
+        if turn:
+            d, rate = best_down(P, tri, n, a)
+            R = _turn_to_down(d)
+            R = _turn_z(_spin_for_footprint((P @ R.T)[:, :2])) @ R
+        else:
+            R = np.eye(3)
+            rate = rate_down(P, tri, n, a, np.array([0.0, 0.0, -1.0]))
+        Q = P @ R.T
+        items.append(dict(ob=ob, R=R, lo=Q.min(0), hi=Q.max(0), rate=rate,
+                          turned=not np.allclose(R, np.eye(3), atol=1e-4)))
+    placed = pack_on_beds([tuple((it["hi"] - it["lo"])[:2]) for it in items], bed, gap)
+    report = dict(pieces=[], beds=0, too_big=[], bed=tuple(bed))
+    for it, (plate, cx, cy, quarter, fits) in zip(items, placed):
+        R, lo, hi = it["R"], it["lo"], it["hi"]
+        if quarter:
+            R = _turn_z(90.0) @ R
+            lo, hi = (np.array([-hi[1], lo[0], lo[2]]), np.array([-lo[1], hi[0], hi[2]]))
+        to = np.array([plate * (bed[0] + LAYOUT_PLATE_SPACE) + cx, cy, 0.0])
+        t = to - np.array([(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, lo[2]])
+        M = Matrix.Identity(4)
+        for r in range(3):
+            for c in range(3):
+                M[r][c] = R[r, c]
+            M[r][3] = t[r] / mm
+        ob = it["ob"]
+        if ob.get(LAYOUT_PROP) is None:
+            ob[LAYOUT_PROP] = [float(x) for row in ob.matrix_world for x in row]
+        ob.matrix_world = M @ ob.matrix_world
+        report["beds"] = max(report["beds"], plate + 1)
+        if not fits:
+            report["too_big"].append(ob.name)
+        foot = float((hi[0] - lo[0]) * (hi[1] - lo[1])) or 1.0
+        report["pieces"].append(dict(
+            name=ob.name, bed=plate, turned=bool(it["turned"] or quarter),
+            size=[float(x) for x in hi - lo], contact=it["rate"]["contact"],
+            overhang_share=it["rate"]["share"], fits=fits,
+            needs_help=bool(it["rate"]["share"] > LAYOUT_SUPPORT_SHARE
+                            or it["rate"]["contact"] < LAYOUT_REST_SHARE * foot)))
+    if items:
+        _draw_bed_outlines(report["beds"], bed, mm)
+    bpy.context.view_layer.update()
+    return report
+
+
+def layout_back():
+    n = 0
+    for ob in bpy.data.objects:
+        m = ob.get(LAYOUT_PROP)
+        if m is None:
+            continue
+        m = [float(x) for x in m]
+        ob.matrix_world = Matrix([m[0:4], m[4:8], m[8:12], m[12:16]])
+        del ob[LAYOUT_PROP]
+        n += 1
+    _clear_bed_outlines()
+    bpy.context.view_layer.update()
+    return n
 
 
 class _ObjectTool(bpy.types.Operator):
@@ -1249,6 +1837,112 @@ class VIBECUT_OT_tool_drop(_ObjectTool):
         return {'FINISHED'}
 
 
+class VIBECUT_OT_print_layout(bpy.types.Operator):
+    """Turn every piece the way it prints best (a flat face on the bed,
+    little overhang, not tall) and put the pieces side by side on the bed.
+    Works on the selected objects; with nothing selected, on every object
+    you can see. Back to Assembled (or Ctrl+Z) undoes it"""
+    bl_idname = "vibecut.print_layout"
+    bl_label = "Print Layout"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    collection: bpy.props.StringProperty(default="", options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, ctx):
+        return ctx.mode == 'OBJECT'
+
+    def execute(self, ctx):
+        p = _props(ctx)
+        obs = layout_candidates(ctx, self.collection)
+        if not obs:
+            self.report({'WARNING'}, "Nothing to lay out: no mesh selected or visible")
+            return {'CANCELLED'}
+        rep = print_layout(obs, ctx.scene, (p.bed_x, p.bed_y), p.layout_gap, p.layout_turn)
+        ps = rep["pieces"]
+        turned = sum(1 for d in ps if d["turned"])
+        lines = ["%d piece%s laid out on %d bed%s of %g x %g mm." % (
+            len(ps), "" if len(ps) == 1 else "s", rep["beds"],
+            "" if rep["beds"] == 1 else "s", p.bed_x, p.bed_y),
+            "%d turned to print better. Tallest: %.0f mm." % (
+                turned, max(d["size"][2] for d in ps))]
+        need = [d["name"] for d in ps if d["needs_help"]]
+        if need:
+            lines.append("%d may need supports or a brim: %s%s" % (
+                len(need), ", ".join(need[:4]), " ..." if len(need) > 4 else ""))
+        if rep["too_big"]:
+            lines.append("Too big for the bed: %s" % ", ".join(rep["too_big"][:4]))
+        lines.append("Next: Export Each Piece as STL.")
+        _set_status(ctx, lines)
+        self.report({'INFO'}, lines[0])
+        return {'FINISHED'}
+
+
+class VIBECUT_OT_print_layout_back(bpy.types.Operator):
+    """Put every laid-out piece back where it stood before Print Layout"""
+    bl_idname = "vibecut.print_layout_back"
+    bl_label = "Back to Assembled"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, ctx):
+        return ctx.mode == 'OBJECT' and (
+            bpy.data.collections.get(LAYOUT_COLL) is not None
+            or any(o.get(LAYOUT_PROP) is not None for o in ctx.view_layer.objects))
+
+    def execute(self, ctx):
+        n = layout_back()
+        _set_status(ctx, ["%d piece%s back where %s stood." % (
+            n, "" if n == 1 else "s", "it" if n == 1 else "they")])
+        return {'FINISHED'}
+
+
+class VIBECUT_OT_export_stls(bpy.types.Operator):
+    """Save every piece as its own STL file, in millimetres. Works on the
+    selected objects; with nothing selected, on every object you can see.
+    Nothing in the scene changes"""
+    bl_idname = "vibecut.export_stls"
+    bl_label = "Export Each Piece as STL"
+    bl_options = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, ctx):
+        return ctx.mode == 'OBJECT' and bool(export_candidates(ctx))
+
+    def execute(self, ctx):
+        p = _props(ctx)
+        obs = export_candidates(ctx)
+        folder = bpy.path.abspath(p.export_dir) if p.export_dir else ""
+        if not folder:
+            folder = default_export_folder(obs)
+            p.export_dir = folder
+        try:
+            out = export_stls(obs, folder, ctx.scene, p.export_on_bed, p.export_bodies)
+        except Exception as e:
+            self.report({'ERROR'}, "Export failed: %s" % e)
+            return {'CANCELLED'}
+        if not out:
+            self.report({'WARNING'}, "Nothing to export: the objects are empty")
+            return {'CANCELLED'}
+        big = max(out, key=lambda d: max(d["size"]))
+        lines = ["Saved %d STL file%s to" % (len(out), "" if len(out) == 1 else "s"),
+                 folder,
+                 "Biggest: %s, %.0f x %.0f x %.0f mm" % ((big["name"],) + tuple(big["size"]))]
+        holes = [d["name"] for d in out if d["open_edges"]]
+        if holes:
+            lines.append("%d with holes (not watertight): %s%s" % (
+                len(holes), ", ".join(holes[:4]), " ..." if len(holes) > 4 else ""))
+        else:
+            lines.append("Every piece is closed (watertight).")
+        for note in sorted({"%s: %s" % (d["object"], d["note"]) for d in out if d["note"]}):
+            lines.append(note)
+        if max(big["size"]) < 5.0:
+            lines.append("WARNING: under 5 mm across. Scale the model first (Scale to Size).")
+        _set_status(ctx, lines)
+        self.report({'INFO'}, "Saved %d STL files to %s" % (len(out), folder))
+        return {'FINISHED'}
+
+
 class _EditTool(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -1520,6 +2214,43 @@ class VIBECUT_PT_tools_print(_ToolsSection, bpy.types.Panel):
         c.operator("vibecut.tool_symmetrize", icon='MOD_MIRROR')
 
 
+class VIBECUT_PT_tools_export(_ToolsSection, bpy.types.Panel):
+    bl_label = "Print Layout & Export"
+    bl_idname = "VIBECUT_PT_tools_export"
+    _icon = 'EXPORT'
+
+    def draw(self, ctx):
+        p = _props(ctx)
+        c = self.layout.column(align=True)
+        c.enabled = ctx.mode == 'OBJECT'
+        n_sel = sum(1 for o in ctx.selected_objects if o.type == 'MESH')
+        if n_sel:
+            c.label(text="%d selected object%s" % (n_sel, "" if n_sel == 1 else "s"),
+                    icon='RESTRICT_SELECT_OFF')
+        else:
+            c.label(text="Nothing selected: every visible object", icon='HIDE_OFF')
+        r = c.row(align=True)
+        r.prop(p, "bed_x", text="Bed X")
+        r.prop(p, "bed_y", text="Y")
+        c.prop(p, "layout_gap")
+        c.prop(p, "layout_turn")
+        r = c.row()
+        r.scale_y = 1.3
+        r.operator("vibecut.print_layout", icon='MOD_ARRAY')
+        c.operator("vibecut.print_layout_back", icon='LOOP_BACK')
+        c.separator()
+        c.prop(p, "export_dir", text="")
+        c.prop(p, "export_on_bed")
+        c.prop(p, "export_bodies")
+        r = c.row()
+        r.scale_y = 1.3
+        r.operator("vibecut.export_stls", icon='EXPORT')
+        folder = bpy.path.abspath(p.export_dir) if p.export_dir else ""
+        if folder and os.path.isdir(folder):
+            c.operator("wm.path_open", text="Open the Folder",
+                       icon='FILE_FOLDER').filepath = folder
+
+
 class VIBECUT_PT_tools_bevel(_ToolsSection, bpy.types.Panel):
     bl_label = "Auto Bevel"
     bl_idname = "VIBECUT_PT_tools_bevel"
@@ -1685,11 +2416,13 @@ _classes = (
     VIBECUT_OT_tool_quadriflow, VIBECUT_OT_tool_decimate,
     VIBECUT_OT_tool_scale, VIBECUT_OT_tool_flat_bottom,
     VIBECUT_OT_tool_symmetrize, VIBECUT_OT_tool_drop,
+    VIBECUT_OT_print_layout, VIBECUT_OT_print_layout_back,
+    VIBECUT_OT_export_stls,
     VIBECUT_OT_tool_make_round, VIBECUT_OT_tool_fill_round,
     VIBECUT_OT_tool_thin_walls, VIBECUT_OT_tool_straighten_wall,
     VIBECUT_OT_tool_snap_loop,
     VIBECUT_PT_tools, VIBECUT_PT_tools_cleanup, VIBECUT_PT_tools_quads,
-    VIBECUT_PT_tools_print, VIBECUT_PT_tools_bevel,
+    VIBECUT_PT_tools_print, VIBECUT_PT_tools_export, VIBECUT_PT_tools_bevel,
     VIBECUT_PT_tools_click_collapse, VIBECUT_PT_tools_flat,
     VIBECUT_PT_quick, VIBECUT_PT_more,
     VIBECUT_PT_tools_round,

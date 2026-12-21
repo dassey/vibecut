@@ -1,7 +1,7 @@
 bl_info = {
     "name":        "VibeCut - Articulated Print Prep",
     "author":      "DIY",
-    "version":     (1, 0, 0, 39),
+    "version":     (1, 0, 0, 47),
     "blender":     (5, 1, 0),
     "location":    "View3D > N-Panel > VibeCut",
     "description": "Prepare organic meshes for articulated 3D printing with ball and socket joints",
@@ -11,7 +11,8 @@ bl_info = {
 import bpy
 from . import (geometry, placement_tool, panels, joints, gizmos,
                detection, geodesic, supports, mesh_tools, auto_detect,
-               tools, click_collapse, hinge, measure)
+               tools, click_collapse, hinge, measure,
+               partscan, partsplit, autosplit)
 
 def _reload_modules():
     import importlib
@@ -29,6 +30,9 @@ def _reload_modules():
     importlib.reload(click_collapse)
     importlib.reload(hinge)
     importlib.reload(measure)
+    importlib.reload(partscan)
+    importlib.reload(partsplit)
+    importlib.reload(autosplit)
 
 if "bpy" in dir():
     _reload_modules()
@@ -55,6 +59,8 @@ def register():
     detection.register_props()
     tools.register_props()
     tools.register()
+    autosplit.register_props()
+    autosplit.register()
     hinge.register_props()
     hinge.register()
     placement_tool.register()
@@ -78,6 +84,8 @@ def unregister():
     placement_tool.unregister()
     hinge.unregister()
     hinge.unregister_props()
+    autosplit.unregister()
+    autosplit.unregister_props()
     tools.unregister()
     tools.unregister_props()
     detection.unregister_props()

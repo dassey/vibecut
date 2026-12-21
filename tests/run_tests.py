@@ -1023,6 +1023,351 @@ def _case_flat_bottom():
     return fails, {"dims": rep["dims_mm"]}
 
 
+def _read_stl(path):
+    import numpy as np
+    with open(path, "rb") as f:
+        f.read(80)
+        n = int(np.frombuffer(f.read(4), dtype="<u4")[0])
+        rec = np.frombuffer(f.read(), dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)),
+                                             ("a", "<u2")])
+    assert len(rec) == n
+    return rec["v"].astype("float64")
+
+
+def _stl_volume(v):
+    import numpy as np
+    return float(np.einsum("ij,ij->i", v[:, 0], np.cross(v[:, 1], v[:, 2])).sum() / 6.0)
+
+
+def _case_export_stls():
+    import shutil
+    import numpy as np
+    scene = bpy.context.scene
+    folder = os.path.join(OUT_DIR, "export_stls")
+    shutil.rmtree(folder, ignore_errors=True)
+    fails = []
+
+    ball = _tool_sphere("ball", r=10.0)
+    ball.location = (50, 20, 30)
+    bm = bmesh.new()
+    add_box(bm, 0, 0, 0, 1, 1, 1)
+    box = obj_from_bm(bm, "box.a")
+    box.scale = (10, 20, 30)
+    box.rotation_euler = (0, 0, math.radians(90))
+    box.location = (-40, 0, 5)
+    bm = bmesh.new()
+    add_box(bm, 0, 0, 0, 1, 1, 1)
+    twin = obj_from_bm(bm, "box_a")
+    twin.scale = (-4, 4, 4)
+    bm = bmesh.new()
+    add_box(bm, 0, 0, 0, 6, 6, 6)
+    add_box(bm, 30, 0, 0, 3, 3, 3)
+    add_box(bm, 33, 0, 0, 0.3, 0.3, 0.3)
+    bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=8.0,
+                              matrix=Matrix.Translation((0, 40, 8)))
+    inner = bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=5.0,
+                                      matrix=Matrix.Translation((0, 40, 8)))
+    bmesh.ops.reverse_faces(bm, faces=list({f for v in inner["verts"] for f in v.link_faces}))
+    kit = obj_from_bm(bm, "kit")
+    bm = bmesh.new()
+    add_box(bm, 0, 0, 0, 4, 12, 4)
+    add_box(bm, 0, 0, 2, 9, 4, 4)
+    cross = obj_from_bm(bm, "cross")
+    cross.location = (60, 60, 0)
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=12, radius=5.0)
+    bmesh.ops.delete(bm, geom=[f for f in bm.faces if f.calc_center_median().z > 2.5],
+                     context='FACES')
+    cup = obj_from_bm(bm, "cup")
+    cup.location = (0, -40, 0)
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=12, radius=5.0)
+    bmesh.ops.split_edges(bm, edges=bm.edges[:])
+    soup = obj_from_bm(bm, "soup")
+    soup.location = (0, -60, 0)
+    for nm, loose in (("sliver", False), ("sliversoup", True)):
+        bm = bmesh.new()
+        bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=12, radius=5.0)
+        bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        e0 = max(bm.edges, key=lambda e: e.calc_length())
+        e0.verts[0].co = e0.verts[1].co
+        if loose:
+            bmesh.ops.split_edges(bm, edges=bm.edges[:])
+        o_ = obj_from_bm(bm, nm)
+        o_.location = (30 if loose else 15, -60, 0)
+    hidden = _tool_sphere("hidden", r=3.0)
+    hidden.hide_set(True)
+    bpy.context.view_layer.update()
+    before = {o.name: (len(o.data.vertices), tuple(o.location)) for o in bpy.data.objects}
+
+    for o in bpy.data.objects:
+        o.select_set(False)
+    obs = tl.export_candidates(bpy.context)
+    names = sorted(o.name for o in obs)
+    if names != ["ball", "box.a", "box_a", "cross", "cup", "kit", "sliver", "sliversoup", "soup"]:
+        fails.append("nothing selected should mean every visible mesh: %s" % names)
+    out = tl.export_stls(obs, folder, scene, on_bed=True, bodies=True)
+    by = {d["name"]: d for d in out}
+    want = {"ball", "box_a", "box_a_2", "cross", "cup", "soup", "sliver", "sliversoup",
+            "kit_part_01_of_03", "kit_part_02_of_03", "kit_part_03_of_03"}
+    if set(by) != want:
+        fails.append("files %s" % sorted(by))
+    files = sorted(os.listdir(folder))
+    if len(files) != len(want) or not all(f.endswith(".stl") for f in files):
+        fails.append("folder holds %s" % files)
+
+    def size_of(name):
+        v = _read_stl(by[name]["file"]).reshape(-1, 3)
+        return v.max(0) - v.min(0), v.min(0), v.max(0)
+
+    info = {}
+    if set(by) == want:
+        sz, lo, hi = size_of("ball")
+        if np.abs(sz - 20.0).max() > 0.2 or abs(lo[2]) > 1e-4 or np.abs(lo[:2] + hi[:2]).max() > 1e-3:
+            fails.append("ball: size %s, lowest %.4f, not centred on the bed" % (sz.round(2), lo[2]))
+        sz, lo, hi = size_of("box_a")
+        if np.abs(sz - (20, 10, 30)).max() > 1e-3 or abs(lo[2]) > 1e-4:
+            fails.append("turned and scaled box: size %s" % sz.round(3))
+        v = _read_stl(by["box_a_2"]["file"])
+        info["mirrored_volume"] = round(_stl_volume(v), 2)
+        if abs(_stl_volume(v) - 64.0) > 0.01:
+            fails.append("mirrored box: volume %.3f, should be +64 (outside out)" % _stl_volume(v))
+        vols = [round(_stl_volume(_read_stl(by["kit_part_%02d_of_03" % i]["file"])), 1)
+                for i in (1, 2, 3)]
+        info["kit_volumes"] = vols
+        hollow = 4.0 / 3.0 * math.pi * (8.0 ** 3 - 5.0 ** 3)
+        if not (0.96 * hollow < vols[0] < hollow and vols[1:] == [216.0, 27.0]):
+            fails.append("kit: volumes %s, expected hollow ball %.0f, 216, 27" % (vols, hollow))
+        if by["kit_part_03_of_03"]["tris"] != 24 or "1 crumb" not in by["kit_part_03_of_03"]["note"]:
+            fails.append("the crumb is not with the small cube: %d triangles, note %r" % (
+                by["kit_part_03_of_03"]["tris"], by["kit_part_03_of_03"]["note"]))
+        if by["cross"]["tris"] != 24:
+            fails.append("two blocks pushed into each other: %d triangles in the file" % by["cross"]["tris"])
+        if by["cup"]["open_edges"] == 0:
+            fails.append("the open cup is called closed")
+        closed = [n for n in want if n != "cup" and by[n]["open_edges"]]
+        if closed:
+            fails.append("called open, but closed: %s" % closed)
+        if by["soup"]["tris"] != 528 or \
+                abs(_stl_volume(_read_stl(by["soup"]["file"])) - 4.0 / 3.0 * math.pi * 125) > 20:
+            fails.append("the ball with split edges did not come out as one ball")
+
+    shutil.rmtree(folder, ignore_errors=True)
+    ball.select_set(True)
+    kit.select_set(True)
+    obs = tl.export_candidates(bpy.context)
+    if sorted(o.name for o in obs) != ["ball", "kit"]:
+        fails.append("selection not honoured: %s" % [o.name for o in obs])
+    out = tl.export_stls(obs, folder, scene, on_bed=False, bodies=False)
+    if sorted(d["name"] for d in out) != ["ball", "kit"]:
+        fails.append("in place: files %s" % [d["name"] for d in out])
+    else:
+        v = _read_stl(out[0]["file"]).reshape(-1, 3)
+        mid = (v.min(0) + v.max(0)) * 0.5
+        if np.abs(mid - (50, 20, 30)).max() > 0.05:
+            fails.append("in place: the ball's middle is at %s" % mid.round(2))
+    scene.unit_settings.system = 'METRIC'
+    scene.unit_settings.scale_length = 0.001
+    out = tl.export_stls([ball], folder, scene)
+    if abs(max(out[0]["size"]) - 20.0) > 0.2:
+        fails.append("unit scale 0.001: ball is %.2f mm" % max(out[0]["size"]))
+    scene.unit_settings.scale_length = 1.0
+    scene.unit_settings.system = 'NONE'
+
+    bm = bmesh.new()
+    for i in range(300):
+        add_box(bm, (i % 20) * 3.0, (i // 20) * 3.0, 0, 1, 1, 1)
+    crumbs = obj_from_bm(bm, "crumbs")
+    out = tl.export_stls([crumbs], folder, scene)
+    if len(out) != 1 or "loose bodies" not in out[0]["note"]:
+        fails.append("300 loose bodies: %d files, note %r" % (len(out), out[0]["note"] if out else ""))
+    bpy.data.objects.remove(crumbs)
+
+    after = {o.name: (len(o.data.vertices), tuple(o.location)) for o in bpy.data.objects}
+    if after != before:
+        fails.append("the export changed the scene")
+    if tl.default_export_folder([ball]).replace("\\", "/").split("/")[-1] != "ball_stl":
+        fails.append("default folder %s" % tl.default_export_folder([ball]))
+    info["files"] = len(want)
+    return fails, info
+
+
+def _world_pts(ob):
+    import numpy as np
+    mw = np.array(ob.matrix_world)
+    P = np.array([v.co[:] for v in ob.data.vertices])
+    return P @ mw[:3, :3].T + mw[:3, 3]
+
+
+def _half_ball(name, r=10.0, peg=False):
+    bm = bmesh.new()
+    bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=16, radius=r)
+    bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:],
+                           plane_co=(0, 0, 0), plane_no=(0, 0, -1), clear_outer=True)
+    bmesh.ops.holes_fill(bm, edges=[e for e in bm.edges if e.is_boundary])
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    if peg:
+        bmesh.ops.create_cone(bm, cap_ends=True, segments=24, radius1=2.0, radius2=2.0,
+                              depth=6.0, matrix=Matrix.Translation((0, 0, -3.0)))
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    return obj_from_bm(bm, name)
+
+
+def _case_print_layout():
+    import shutil
+    import numpy as np
+    scene = bpy.context.scene
+    fails, info = [], {}
+
+    dome = _half_ball("dome")
+    dome.rotation_euler = (math.radians(180), 0, 0)
+    dome.location = (0, 0, 30)
+    side = _half_ball("side")
+    side.rotation_euler = (0, math.radians(90), 0)
+    side.location = (40, 0, 30)
+    pegged = _half_ball("pegged", peg=True)
+    pegged.location = (80, 0, 30)
+    bm = bmesh.new()
+    add_box(bm, 0, 0, 0, 60, 10, 5)
+    slab = obj_from_bm(bm, "slab")
+    slab.location = (120, 0, 0)
+    bm = bmesh.new()
+    add_box(bm, 0, 0, 0, 20, 20, 20)
+    cube = obj_from_bm(bm, "cube")
+    cube.location = (160, 0, 7)
+    cube.rotation_euler = (0, 0, math.radians(90))
+    bpy.ops.mesh.primitive_torus_add(major_radius=30.0, minor_radius=3.0, major_segments=48,
+                                     minor_segments=12, location=(220, 0, 33),
+                                     rotation=(math.radians(90), 0, 0))
+    ring = bpy.context.active_object
+    ring.name = "ring"
+    ring.select_set(False)
+    obs = [dome, side, pegged, slab, cube]
+    bpy.context.view_layer.update()
+    before = {o.name: [list(r) for r in o.matrix_world] for o in obs}
+    cube_rot = np.array(cube.matrix_world)[:3, :3].copy()
+
+    rep = tl.print_layout(obs, scene, bed=(256.0, 256.0), gap=5.0)
+    by = {d["name"]: d for d in rep["pieces"]}
+    info["beds"] = rep["beds"]
+    if rep["beds"] != 1 or rep["too_big"]:
+        fails.append("five small pieces: %d beds, too big %s" % (rep["beds"], rep["too_big"]))
+    for ob in obs:
+        P = _world_pts(ob)
+        if abs(P[:, 2].min()) > 1e-4:
+            fails.append("%s does not sit on the bed (lowest %.4f)" % (ob.name, P[:, 2].min()))
+        if np.abs(P[:, :2]).max() > 128.0:
+            fails.append("%s is off the bed" % ob.name)
+    for ob in (dome, side):
+        P = _world_pts(ob)
+        on_bed = int((P[:, 2] < 1e-3).sum())
+        if abs(P[:, 2].max() - 10.0) > 0.05 or on_bed < 30:
+            fails.append("%s: flat face not on the bed (height %.2f, %d points down)"
+                         % (ob.name, P[:, 2].max(), on_bed))
+    tip = np.array(pegged.matrix_world @ Vector((0, 0, -6.0)))
+    info["peg_tip_height"] = round(float(tip[2]), 2)
+    if tip[2] < 1.0:
+        fails.append("the peg points at the bed (tip %.2f above it)" % tip[2])
+    P = _world_pts(slab)
+    sz = P.max(0) - P.min(0)
+    if abs(sz[2] - 5.0) > 1e-3 or abs(sz[0] - 60.0) > 1e-3:
+        fails.append("slab lies %s, expected 60 x 10 x 5" % sz.round(2))
+    if not np.allclose(np.array(cube.matrix_world)[:3, :3], cube_rot, atol=1e-5) or by["cube"]["turned"]:
+        fails.append("the cube was turned for nothing")
+    if not (by["dome"]["turned"] and by["side"]["turned"] and by["slab"]["turned"]):
+        fails.append("turned flags: %s" % {k: v["turned"] for k, v in by.items()})
+    boxes = [(o.name, _world_pts(o)) for o in obs]
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            a, b = boxes[i][1], boxes[j][1]
+            gap = np.maximum(a.min(0)[:2] - b.max(0)[:2], b.min(0)[:2] - a.max(0)[:2]).max()
+            if gap < 5.0 - 1e-3:
+                fails.append("%s and %s are %.2f apart, not 5" % (boxes[i][0], boxes[j][0], gap))
+    beds = bpy.data.collections.get(tl.LAYOUT_COLL)
+    if beds is None or len(beds.objects) != 1 or len(beds.objects[0].data.polygons):
+        fails.append("no bed outline (or it has faces)")
+
+    rr = tl.print_layout([ring], scene, bed=(256.0, 256.0), gap=5.0)
+    P = _world_pts(ring)
+    info["ring_height"] = round(float(P[:, 2].max() - P[:, 2].min()), 2)
+    if info["ring_height"] > 6.5:
+        fails.append("the thin ring stands on its edge (%.1f tall)" % info["ring_height"])
+    tl.layout_back()
+    bpy.data.objects.remove(ring)
+    tl.print_layout(obs, scene, bed=(256.0, 256.0), gap=5.0)
+
+    folder = os.path.join(OUT_DIR, "print_layout")
+    shutil.rmtree(folder, ignore_errors=True)
+    for o in bpy.data.objects:
+        o.select_set(False)
+    out = tl.export_stls(tl.export_candidates(bpy.context), folder, scene)
+    names = sorted(d["name"] for d in out)
+    if names != ["cube", "dome", "pegged", "side", "slab"]:
+        fails.append("export after the layout: %s" % names)
+    else:
+        v = _read_stl([d for d in out if d["name"] == "dome"][0]["file"]).reshape(-1, 3)
+        if abs(v[:, 2].max() - 10.0) > 0.05:
+            fails.append("exported dome is %.2f tall, not 10" % v[:, 2].max())
+    if [o.name for o in tl.layout_candidates(bpy.context)] != ["cube", "dome", "pegged", "side", "slab"]:
+        fails.append("the bed outline counts as a piece")
+
+    tl.print_layout(obs, scene, bed=(256.0, 256.0), gap=5.0)
+    n = tl.layout_back()
+    after = {o.name: [list(r) for r in o.matrix_world] for o in obs}
+    worst = max(abs(a - b) for k in before for ra, rb in zip(before[k], after[k])
+                for a, b in zip(ra, rb))
+    if n != 5 or worst > 1e-5:
+        fails.append("Back to Assembled: %d pieces, off by %.6f" % (n, worst))
+    if bpy.data.collections.get(tl.LAYOUT_COLL) is not None or any(
+            o.get(tl.LAYOUT_PROP) is not None for o in obs):
+        fails.append("Back to Assembled left the outline or the marks behind")
+
+    rep = tl.print_layout(obs, scene, bed=(256.0, 256.0), gap=5.0, turn=False)
+    P = _world_pts(dome)
+    if any(d["turned"] for d in rep["pieces"]) or abs(P[:, 2].min()) > 1e-4 or \
+            int((P[:, 2] > 10.0 - 1e-3).sum()) < 30:
+        fails.append("Turn Best Side Down off: the dome was turned")
+    tl.layout_back()
+
+    for o in list(bpy.data.objects):
+        bpy.data.objects.remove(o)
+    plates = []
+    for i in range(12):
+        bm = bmesh.new()
+        add_box(bm, 0, 0, 0, 4, 100, 60)
+        o = obj_from_bm(bm, "plate%02d" % i)
+        o.location = (i * 7.0, 0, 0)
+        plates.append(o)
+    bm = bmesh.new()
+    add_box(bm, 0, 0, 0, 10, 300, 40)
+    giant = obj_from_bm(bm, "giant")
+    rep = tl.print_layout(plates + [giant], scene, bed=(256.0, 256.0), gap=5.0)
+    on = {}
+    for d in rep["pieces"]:
+        on.setdefault(d["bed"], []).append(d["name"])
+    info["per_bed"] = sorted(len(v) for v in on.values())
+    if rep["beds"] != 3 or info["per_bed"] != [1, 6, 6] or rep["too_big"] != ["giant"]:
+        fails.append("12 plates + a giant: %d beds %s, too big %s"
+                     % (rep["beds"], info["per_bed"], rep["too_big"]))
+    step = 256.0 + tl.LAYOUT_PLATE_SPACE
+    for o in plates:
+        P = _world_pts(o)
+        k = by_bed = [d["bed"] for d in rep["pieces"] if d["name"] == o.name][0]
+        if P[:, 0].min() < k * step - 128.0 - 1e-3 or P[:, 0].max() > k * step + 128.0 + 1e-3 \
+                or np.abs(P[:, 1]).max() > 128.0 + 1e-3 or abs(P[:, 2].min()) > 1e-4:
+            fails.append("%s is not on bed %d" % (o.name, k + 1))
+    for i in range(len(plates)):
+        for j in range(i + 1, len(plates)):
+            a, b = _world_pts(plates[i]), _world_pts(plates[j])
+            gap = np.maximum(a.min(0)[:2] - b.max(0)[:2], b.min(0)[:2] - a.max(0)[:2]).max()
+            if gap < 5.0 - 1e-3:
+                fails.append("plates %d and %d are %.2f apart" % (i, j, gap))
+    if len(bpy.data.collections[tl.LAYOUT_COLL].objects) != 3:
+        fails.append("bed outlines: %d, expected 3" % len(bpy.data.collections[tl.LAYOUT_COLL].objects))
+    tl.layout_back()
+    return fails, info
+
+
 def _case_thin_walls():
     bm = bmesh.new()
     add_box(bm, 0, 0, 0, 0.6, 20, 20)
@@ -1251,6 +1596,8 @@ TOOL_CASES = [
     ("tools_straighten_thick_wall", _case_straighten_thick_wall),
     ("tools_snap_loop", _case_snap_loop),
     ("tools_flat_bottom", _case_flat_bottom),
+    ("tools_export_stls", _case_export_stls),
+    ("tools_print_layout", _case_print_layout),
     ("tools_thin_walls", _case_thin_walls),
     ("tools_symmetrize", _case_symmetrize),
     ("tools_even_remesh", _case_even_remesh),
@@ -1885,12 +2232,20 @@ def main():
         run_color_shell_case(results)
     elif os.environ.get("VC_ONLY") == "measure":
         run_measure_cases(results)
+    elif os.environ.get("VC_ONLY") == "split":
+        run_split_cases(results)
     else:
         _run_all(results)
     _finish(results)
 
 
+def run_split_cases(results):
+    cases = _load("vibecut_autosplit_cases", os.path.join(HERE, "autosplit_cases.py"))
+    cases.run(results)
+
+
 def _run_all(results):
+    run_split_cases(results)
     run_support_cases(results)
     run_flatten_case(results)
     run_line_shape_cases(results)
