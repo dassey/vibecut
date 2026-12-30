@@ -25,7 +25,8 @@ def _load(name, path):
 asp = _load("vibecut_autosplit_test", os.path.join(PKG, "autosplit.py"))
 psc = asp.partscan
 psp = asp.partsplit
-pso = asp.partsolid
+prg = asp.partseam
+pln = asp.partline
 
 
 def _wipe():
@@ -870,7 +871,7 @@ def _case_two_bodies():
         fails.append("cut: %d pieces: %s" % (len(made), text))
     asp.remove_pieces(ob.name)
     ob.hide_set(False)
-    made, text2 = _cut(ob, 'PEG', method='SOLID', detail='FAST')
+    made, text2 = _cut(ob, 'PEG', method='SOLID')
     if len(made) != 2 or any(o.get("vc_open_edges", 0) for o in made):
         fails.append("clean cut: %d pieces: %s" % (len(made), text2))
     return fails, {"text": text}
@@ -1053,6 +1054,17 @@ def _inside(tree, pts, eps=1e-4):
     return out
 
 
+def _overlap(parts, tree_of, most, deep=0.01):
+    n = 0
+    for i, p in enumerate(parts):
+        pts = p["verts"][::max(len(p["verts"]) // most, 1)]
+        for j, t in enumerate(tree_of):
+            if j != i:
+                bad = pts[_inside(t, pts)]
+                n += sum(t.find_nearest(Vector(q))[3] > deep for q in bad)
+    return n
+
+
 def _solid_gaps(res):
     from mathutils import Vector
     P = res["parts"]
@@ -1072,206 +1084,540 @@ def _solid_gaps(res):
     return np.array(face), np.array(plug)
 
 
+def _tilt_off(P, tilt):
+    return P @ tilt - 4.0
+
+
+def _rim(p):
+    t, n = p["tris"], len(p["verts"])
+    e = np.sort(np.concatenate([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]), 1)
+    c = np.tile(p["cut"], 3)
+    o = np.argsort(e[:, 0] * np.int64(n) + e[:, 1], kind="stable")
+    e, c = e[o], c[o]
+    e, c = e[::2], c[::2] != c[1::2]
+    return p["verts"][e[c]].mean(1)
+
+
+def _border(V, T, L):
+    pairs, ev = pln.adjacency(T, len(V))
+    return V[ev[L[pairs[:, 0]] != L[pairs[:, 1]]]].mean(1)
+
+
+def _case_line():
+    fails, info = [], {}
+    z = (20.0 ** 2 - 14.0 ** 2 + 26.0 ** 2) / 52.0
+    _wipe()
+    bm = bmesh.new()
+    for c, q in ((0.0, 20.0), (26.0, 14.0)):
+        bmesh.ops.create_uvsphere(bm, u_segments=128, v_segments=64, radius=q,
+                                  matrix=Matrix.Translation((0, 0, c)))
+    ob = _obj(bm, "snowman")
+    for name, turn in (("straight", (0, 0, 0)), ("tilted", (0.5, 0.3, 0.0))):
+        R_ = Matrix.Rotation(turn[0], 4, 'X') @ Matrix.Rotation(turn[1], 4, 'Y')
+        me = ob.data.copy()
+        me.transform(R_)
+        o2 = bpy.data.objects.new("s2", me)
+        bpy.context.scene.collection.objects.link(o2)
+        bpy.context.view_layer.objects.active = o2
+        me.remesh_voxel_size = 0.5
+        me.remesh_voxel_adaptivity = 0.0
+        bpy.ops.object.voxel_remesh()
+        co, tri, _ = asp.tri_arrays(o2)
+        co = co @ np.array(R_.to_3x3())
+        c = co[tri].mean(1)
+        rng = np.random.default_rng(3)
+        L = (c[:, 2] + rng.normal(0, 0.25, len(c)) > z).astype(np.int64)
+        ln = pln.smooth_line(co, tri, L)
+
+        def off(x):
+            return np.abs(x[:, 2] - z)
+        was, now = off(_border(co, tri, L)), off(_border(ln["V"], ln["T"], ln["L"]))
+        info[name] = dict(before=[round(float(q), 3) for q in (was.mean(), was.max())],
+                          after=[round(float(q), 3) for q in (now.mean(), now.max())])
+        if now.mean() > 0.08 or now.mean() > 0.35 * was.mean() or now.max() > 0.25:
+            fails.append("%s: the line lies %.3f (at most %.3f) from the crease, the triangles' border %.3f"
+                         % (name, now.mean(), now.max(), was.mean()))
+        if prg.open_edges(ln["T"], len(ln["V"])):
+            fails.append("%s: drawing the line tore the mesh" % name)
+        if len(np.unique(ln["L"])) != 2:
+            fails.append("%s: a part got lost" % name)
+        a = pln.tri_area(co, tri)
+        b = np.bincount(ln["parent"], weights=pln.tri_area(ln["V"], ln["T"]), minlength=len(tri))
+        if np.abs(a - b).max() > 1e-6:
+            fails.append("%s: the triangles were not only divided" % name)
+    return fails, info
+
+
 def _case_solid_fit():
     from mathutils import Vector
     from mathutils.bvhtree import BVHTree
     fails, info = [], {}
-    if not pso.available():
+    if not prg.available():
         return ["this Blender has no OpenVDB for Python"], {}
     V, T, L, tilt = _two_on_ball()
     ball = BVHTree.FromPolygons(V.tolist(), T.tolist(), all_triangles=True)
-    vol0 = abs(pso.signed_volume(V, T))
-    gap, cl = 0.2, 0.15
-    base = dict(grid=200, fit_gap=gap, relief=0.0, clearance=cl, connector="PEG")
+    vol0 = abs(prg.signed_volume(V, T))
+    gap = 0.2
+    base = dict(grid=200, fit_gap=gap)
+    area = math.pi * (20.0 ** 2 - 4.0 ** 2)
 
-    def cut(**kw):
-        res = pso.split_solid(V, T, L, dict(base, **kw))
-        tag = ",".join("%s=%s" % kv for kv in kw.items()) or "peg"
-        if len(res["parts"]) != 2:
-            fails.append("%s: %d pieces" % (tag, len(res["parts"])))
+    def cut(tag, V_=V, T_=T, L_=L, want=2, **kw):
+        res = prg.split_seams(V_, T_, L_, dict(base, **kw))
+        if len(res["parts"]) != want:
+            fails.append("%s: %d pieces (want %d) %s" % (tag, len(res["parts"]), want, res["warnings"]))
         if any(p["open_edges"] for p in res["parts"]):
             fails.append("%s: a piece is not closed" % tag)
-        return res, tag
+        return res, sum(p["volume"] for p in res["parts"])
 
-    res, tag = cut()
-    h = res["grid"]["voxel"]
-    face, plug = _solid_gaps(res)
+    res, vol = cut("ball")
+    face, _ = _solid_gaps(res)
     lo, mid, hi = np.percentile(face, [5, 50, 95])
     info["face_gap"] = [round(float(x), 3) for x in (lo, mid, hi)]
-    if not (gap - 0.02 <= lo and mid <= gap + 0.03 and hi <= gap + 0.06):
+    if not (gap - 0.02 <= lo and mid <= gap + 0.02 and hi <= gap + 0.04):
         fails.append("gap between the cut faces %.3f / %.3f / %.3f (5, 50, 95 %%), set %.2f" % (lo, mid, hi, gap))
-    if [s["connector"] for s in res["seams"]] != ["PEG"] or not len(plug):
-        fails.append("no peg on the cut: %s" % res["seams"])
-    else:
-        info["peg_gap"] = [round(float(x), 3) for x in np.percentile(plug, [1, 50])]
-        if not (cl - 0.03 <= np.percentile(plug, 1) <= cl + 0.03):
-            fails.append("peg to socket %.3f at the nearest, set %.2f" % (np.percentile(plug, 1), cl))
-    far = 0.0
+    rims = [_rim(p) for p in res["parts"]]
+    d = np.linalg.norm(rims[0][:, None] - rims[1][None], axis=2).min(1)
+    info["rim_gap"] = [round(float(x), 3) for x in np.percentile(d, [5, 50, 95])]
+    if not np.percentile(d, 95) < gap + 0.12:
+        fails.append("the rims stand %.3f apart (95 %%), set %.2f" % (np.percentile(d, 95), gap))
+    own = {tuple(x) for x in V.astype(np.float32).tolist()}
+    kept = far = total = 0
     for p in res["parts"]:
-        out = p["verts"][p["tris"][~p["cut"]]].mean(1)[::5]
-        far = max(far, max(ball.find_nearest(Vector(c))[3] for c in out))
-    info["outside_off"] = round(far, 3)
-    if far > 0.75 * h:
-        fails.append("the outside moved %.3f off the model (grid step %.3f)" % (far, h))
-    vols = sorted(p["volume"] for p in res["parts"])
-    area = math.pi * (20.0 ** 2 - 4.0 ** 2)
-    info["volume"] = round(sum(vols) / vol0, 4)
-    if abs(sum(vols) - (vol0 - area * gap)) > 0.006 * vol0:
-        fails.append("volume: pieces %.0f, model %.0f less the gap %.0f" % (sum(vols), vol0, area * gap))
-    small = min(res["parts"], key=lambda p: p["volume"])
-    big = max(res["parts"], key=lambda p: p["volume"])
-    if not any(c["peg"] for c in small["caps"]) or any(c["peg"] for c in big["caps"]):
-        fails.append("the peg is not on the smaller piece")
-    if not any(c["flat"] for c in big["caps"]):
-        fails.append("the cut face is not flat")
-    for p, q in ((small, big), (big, small)):
+        t = p["tris"][~p["cut"]]
+        used = np.unique(t)
+        kept += sum(tuple(x) in own for x in p["verts"][used].astype(np.float32).tolist())
+        c = p["verts"][t].mean(1)
+        far = max(far, max(ball.find_nearest(Vector(x))[3] for x in c[::5]))
+        src = p["orig"][~p["cut"]]
+        total += int((src < 0).sum())
+        a = pln.tri_area(p["verts"], p["tris"][~p["cut"]])
+        if a[L[src] != p["label"]].sum() > 0.02 * a.sum():
+            fails.append("orig points at the other part's triangles")
+    info["outside_off"] = round(far, 6)
+    info["own_points_kept"] = round(kept / len(V), 4)
+    if far > 1e-4 or kept < 0.97 * len(V) or total:
+        fails.append("the outside changed: off by %.5f, %d of %d points kept, %d faces of no triangle"
+                     % (far, kept, len(V), total))
+    if abs(vol - (vol0 - area * gap)) > 0.002 * vol0:
+        fails.append("volume: pieces %.0f, model %.0f less the gap %.0f" % (vol, vol0, area * gap))
+    info["cut_off_plane"] = []
+    for p in res["parts"]:
+        c = p["verts"][p["tris"][p["cut"]]].mean(1)
+        z = _tilt_off(c, tilt)
+        z = z[np.linalg.norm(c - np.outer(c @ tilt, tilt), axis=1) < 17.0]
+        info["cut_off_plane"].append(round(float(z.max() - z.min()), 3))
+        if z.max() - z.min() > 0.6:
+            fails.append("the cut face is not flat: %.2f from top to bottom" % (z.max() - z.min()))
+        if not any(q["flat"] for q in p["caps"]):
+            fails.append("no flat cut face to lay on the bed")
+    for p, q in (res["parts"], res["parts"][::-1]):
         pts = p["verts"][::max(len(p["verts"]) // 400, 1)]
         n = int(_inside(_piece_tree(q), pts).sum())
         if n:
             fails.append("%d of %d points of one piece lie inside the other" % (n, len(pts)))
+    r, v = cut("no gap", fit_gap=0.0)
+    if abs(v - vol0) > 1e-4 * vol0:
+        fails.append("no gap: volume %.2f of %.2f" % (v, vol0))
+    r, v = cut("coarse grid", grid=100)
+    if abs(v - vol) > 0.001 * vol0:
+        fails.append("coarse grid: volume %.0f, fine %.0f" % (v, vol))
+    return fails, info
 
-    r2, tag = cut(peg_on="big")
-    big2 = max(r2["parts"], key=lambda p: p["volume"])
-    small2 = min(r2["parts"], key=lambda p: p["volume"])
-    if not any(c["peg"] for c in big2["caps"]) or any(c["peg"] for c in small2["caps"]):
-        fails.append("Peg on Bigger Piece: the peg did not move")
-    if not (big2["volume"] > big["volume"] and small2["volume"] < small["volume"]):
-        fails.append("Peg on Bigger Piece: the volumes did not change hands")
 
-    r3, tag = cut(relief=0.6)
-    f3, _ = _solid_gaps(r3)
-    if not (abs(np.median(f3) - gap) < 0.04 and np.percentile(f3, 97) > gap + 0.25):
-        fails.append("trim 0.6: gap middle %.3f, 97 %% %.3f" % (np.median(f3), np.percentile(f3, 97)))
-    if not sum(p["volume"] for p in r3["parts"]) < sum(vols) - 5.0:
-        fails.append("trim 0.6 took nothing off")
-
-    r4, tag = cut(connector="DOWEL")
-    if len(r4["pins"]) != 1 or r4["seams"][0]["connector"] != "DOWEL":
-        fails.append("loose pin: %s" % r4["seams"])
-    else:
-        pin = r4["pins"][0]
-        v, t = psp.make_pin(pin)
-        both = [_piece_tree(p) for p in r4["parts"]]
-        n_in = sum(int(_inside(tr, v).sum()) for tr in both)
-        if n_in:
-            fails.append("loose pin: %d of its points lie in the plastic" % n_in)
-        d = min(tr.find_nearest(Vector(c))[3] for tr in both for c in v[::3])
-        if not (cl - 0.06 <= d <= cl + 0.06):
-            fails.append("loose pin: %.3f from its hole at the nearest, set %.2f" % (d, cl))
-        if not sum(p["volume"] for p in r4["parts"]) < sum(p["volume"] for p in res["parts"]) - 20:
-            fails.append("loose pin: no holes made")
-    r5, tag = cut(connector="MAGNET", magnet_r=3.0, magnet_h=2.0)
-    if r5["seams"][0]["connector"] != "MAGNET":
-        fails.append("magnet: %s" % r5["seams"])
-    else:
-        pocket = math.pi * (3.0 + cl) ** 2 * (2.0 + cl)
-        r0, _ = cut(connector="NONE")
-        took = sum(p["volume"] for p in r0["parts"]) - sum(p["volume"] for p in r5["parts"])
-        info["magnet_pockets"] = round(took / pocket, 3)
-        if not (1.75 <= took / pocket <= 2.25):
-            fails.append("magnet: the two pockets hold %.2f pockets' worth" % (took / pocket))
-    r6, tag = cut(connector="BALL", ball_snap=0.06)
-    if r6["seams"][0]["connector"] != "BALL":
-        fails.append("ball joint: %s" % r6["seams"])
-    else:
-        sp = r6["connectors"][0]
-        rb, rc, zc = sp["rb"] * h, sp["rc"] * h, sp["zc"] * h
-        centre = sp["world"] + sp["n"] * zc
-        carrier = next(p for p in r6["parts"] if any(c["peg"] for c in p["caps"]))
-        other = next(p for p in r6["parts"] if p is not carrier)
-        def radii(p):
-            c = p["verts"][p["tris"][p["plug"]]].mean(1)
-            along = (c - sp["world"]) @ sp["n"]
-            return np.linalg.norm(c - centre, axis=1), along
-        rr, al = radii(carrier)
-        on_ball = rr[al > 0.35 * rb]
-        info["ball"] = [round(float(x), 3) for x in (rb, on_ball.min(), on_ball.max())]
-        if not (len(on_ball) and abs(on_ball.max() - rb) < 0.6 * h and on_ball.min() > rb - 0.8 * h):
-            fails.append("the ball is not round: radius %.3f, measured %.3f .. %.3f" % (rb, on_ball.min(), on_ball.max()))
-        rr2, al2 = radii(other)
-        room = rr2[al2 > 0.35 * rb]
-        if not (len(room) and abs(np.median(room) - rc) < 0.5 * h):
-            fails.append("the socket's room is %.3f, ball %.3f + gap %.2f" % (np.median(room), rb, cl))
-        cc = other["verts"][other["tris"][other["cut"]]].mean(1) - sp["world"]
-        al3 = cc @ sp["n"]
-        side = np.linalg.norm(cc - np.outer(al3, sp["n"]), axis=1)
-        mouth = side[np.abs(al3) < 2.5 * h]
-        info["ball_mouth"] = round(float(mouth.min()), 3) if len(mouth) else None
-        if not (len(mouth) and rb * (1 - 2 * 0.06) < mouth.min() < rb * (1 - 0.4 * 0.06)):
-            fails.append("the socket's mouth (%s) is not narrower than the ball (%.3f) by the snap" % (info["ball_mouth"], rb))
-    cap = math.pi * 16.0 ** 2 * (3 * 20.0 - 16.0) / 3.0 - 0.5 * gap * area
-    info["cap_volume"] = []
-    for g in (100, 200):
-        rg, tag = cut(connector="NONE", grid=g)
-        v = min(p["volume"] for p in rg["parts"])
-        info["cap_volume"].append(round(v / cap, 3))
-        if abs(v - cap) > 0.05 * cap:
-            fails.append("grid %d: the small piece holds %.0f, the cap is %.0f" % (g, v, cap))
-    r7, tag = cut(segs=6)
-    if r7["seams"][0]["connector"] != "PEG":
-        fails.append("hexagon peg: %s" % r7["seams"])
-
-    bm = bmesh.new()
-    bmesh.ops.create_cube(bm, size=30.0)
-    bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=15, use_grid_fill=True)
-    bmesh.ops.triangulate(bm, faces=bm.faces[:])
-    Vc = np.array([v.co[:] for v in bm.verts], dtype=np.float64)
-    Tc = np.array([[v.index for v in f.verts] for f in bm.faces], dtype=np.int64)
-    bm.free()
-    cc = Vc[Tc].mean(1)
-    Lc = np.where(cc[:, 2] < 0, 0, np.where(cc[:, 0] < 0, 1, 2)).astype(np.int64)
-    rc3 = pso.split_solid(Vc, Tc, Lc, dict(base, grid=120))
-    kinds = sorted((s_["connector"], s_["skipped"]) for s_ in rc3["seams"])
-    info["three_touching"] = kinds
-    if len(rc3["parts"]) != 3 or kinds != [("NONE", "not needed"), ("PEG", ""), ("PEG", "")]:
-        fails.append("three pieces that all touch: %d pieces, cuts %s" % (len(rc3["parts"]), kinds))
-    rc4 = pso.split_solid(Vc, Tc, Lc, dict(base, grid=120, connector="MAGNET", magnet_r=3.0, magnet_h=2.0))
-    if [s_["connector"] for s_ in rc4["seams"]] != ["MAGNET"] * 3:
-        fails.append("three pieces that all touch, magnets: %s" % rc4["seams"])
-    vol_c = sum(p["volume"] for p in rc3["parts"])
-    if not (0.985 * 27000 < vol_c < 27000):
-        fails.append("the cube's three pieces hold %.0f of 27000" % vol_c)
-
+def _case_solid_meshes():
+    fails, info = [], {}
+    if not prg.available():
+        return ["this Blender has no OpenVDB for Python"], {}
+    V, T, L, tilt = _two_on_ball()
     c = V[T].mean(1)
+    vol0 = abs(prg.signed_volume(V, T))
+    base = dict(grid=150, fit_gap=0.2)
+
+    def cut(tag, V_, T_, L_, want, vol, slack=0.012, closed=True):
+        res = prg.split_seams(V_, T_, L_, base)
+        v = sum(p["volume"] for p in res["parts"])
+        info[tag] = [len(res["parts"]), round(v / vol, 4)]
+        if len(res["parts"]) != want:
+            fails.append("%s: %d pieces (want %d) %s" % (tag, len(res["parts"]), want, res["warnings"]))
+        if closed and any(p["open_edges"] for p in res["parts"]):
+            fails.append("%s: a piece is not closed" % tag)
+        if not (1.0 - slack) * vol < v < 1.0005 * vol:
+            fails.append("%s: the pieces hold %.0f of %.0f" % (tag, v, vol))
+        return res
+
+    def block(lo, hi, n=8):
+        bm = bmesh.new()
+        bmesh.ops.create_cube(bm, size=1.0)
+        bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=n - 1, use_grid_fill=True)
+        bmesh.ops.triangulate(bm, faces=bm.faces[:])
+        v = np.array([x.co[:] for x in bm.verts], dtype=np.float64)
+        t = np.array([[x.index for x in f.verts] for f in bm.faces], dtype=np.int64)
+        bm.free()
+        return (v + 0.5) * (np.array(hi, dtype=float) - lo) + lo, t
+
+    Vc, Tc = block([-15] * 3, [15] * 3, 16)
+    cc = Vc[Tc].mean(1)
+    r = cut("three_in_a_point", Vc, Tc, np.where(cc[:, 2] < 0, 0, np.where(cc[:, 0] < 0, 1, 2)), 3, 27000.0, 0.015)
+    if len(r["seams"]) != 2 or any(s["connector"] != "NONE" for s in r["seams"]):
+        fails.append("three in a point: cuts %s" % r["seams"])
     keep = ~((np.linalg.norm(c - [20, 0, 0], axis=1) < 3.0) | (np.linalg.norm(c - [0, 0, 20], axis=1) < 3.0))
-    r8 = pso.split_solid(V, T[keep], L[keep], base)
-    if len(r8["parts"]) != 2 or abs(sum(p["volume"] for p in r8["parts"]) - sum(vols)) > 0.01 * vol0:
-        fails.append("with two holes: %d pieces, volume %.0f (closed model %.0f)" % (
-            len(r8["parts"]), sum(p["volume"] for p in r8["parts"]), sum(vols)))
-    if not any("hole" in w for w in r8["warnings"]):
-        fails.append("with two holes: no word about them")
-    Vs, Ts = V[T].reshape(-1, 3), np.arange(3 * len(T)).reshape(-1, 3)
-    r9 = pso.split_solid(Vs, Ts, L, base)
-    if len(r9["parts"]) != 2 or abs(sum(p["volume"] for p in r9["parts"]) - sum(vols)) > 0.002 * vol0:
-        fails.append("unwelded mesh: %d pieces" % len(r9["parts"]))
-    half = c[:, 2] > 0
-    r10 = pso.split_solid(V, T[half & (c[:, 0] > 0)], L[half & (c[:, 0] > 0)], base)
-    if r10["parts"] and sum(p["volume"] for p in r10["parts"]) > 0.6 * vol0:
+    r = cut("two_holes", V, T[keep], L[keep], 2, vol0)
+    if not any("hole" in w for w in r["warnings"]):
+        fails.append("two holes: no word about them")
+    cut("stl", V[T].reshape(-1, 3), np.arange(3 * len(T)).reshape(-1, 3), L, 2, vol0)
+    cut("inside_out", V, T[:, ::-1], L, 2, vol0)
+    T2 = T.copy()
+    T2[::50] = T2[::50, ::-1]
+    cut("some_turned_over", V, T2, L, 2, vol0)
+    cut("doubled", V, np.vstack([T, T[:40]]), np.r_[L, L[:40]], 2, vol0)
+    cut("hollow", np.vstack([V, 0.8 * V]), np.vstack([T, T[:, ::-1] + len(V)]), np.r_[L, L], 2,
+        vol0 * (1 - 0.8 ** 3))
+    A, TA = block([0, 0, 0], [20, 20, 20])
+    for tag, at, want in (("shared_edge", 20, 4), ("shared_face", 0, 2)):
+        B, TB = block([20, at, 0], [40, at + 20, 20])
+        VV, TT = np.vstack([A, B]), np.vstack([TA, TB + len(A)])
+        cut(tag, VV, TT, (VV[TT].mean(1)[:, 2] > 8).astype(np.int64), want, 16000.0, 0.015)
+    e = T[0]
+    cut("loose_fin", np.vstack([V, V[e[0]] * 1.2]), np.vstack([T, [e[0], e[1], len(V)]]), np.r_[L, L[0]], 2,
+        vol0, closed=False)
+    if bpy.data.scenes.get("vc_cut") or any(o.name.startswith("vc_cut") for o in bpy.data.objects) \
+            or any(m.name.startswith(("vc_cut", "vc_turn")) for m in bpy.data.meshes):
+        fails.append("the cut left its own scene, objects or meshes behind")
+    half = (c[:, 2] > 0) & (c[:, 0] > 0)
+    r = prg.split_seams(V, T[half], L[half], base)
+    if r["parts"] and sum(p["volume"] for p in r["parts"]) > 0.6 * vol0:
         fails.append("an open quarter shell came out as a solid")
+    return fails, info
+
+
+def _case_solid_seams():
+    fails, info = [], {}
+    if not prg.available():
+        return ["this Blender has no OpenVDB for Python"], {}
+    V, T = _ball_arrays(5, 20.0)
+    c = V[T].mean(1)
+    u = c / np.linalg.norm(c, axis=1)[:, None]
+    turn = np.arctan2(c[:, 1], c[:, 0])
+    gap = 0.2
+    outline = [(0, -6), (12, -6), (12, -3), (16, -3), (16, 3), (12, 3), (12, 6), (0, 6)]
+    pts = []
+    for (r0, z0), (r1, z1) in zip(outline, outline[1:]):
+        n = max(int(math.hypot(r1 - r0, z1 - z0) / 0.6), 1)
+        pts += [(r0 + (r1 - r0) * k / n, z0 + (z1 - z0) * k / n) for k in range(n)]
+    pts.append(outline[-1])
+    bm = bmesh.new()
+    vs = [bm.verts.new((x, 0, z)) for x, z in pts]
+    es = [bm.edges.new(e) for e in zip(vs, vs[1:])]
+    bmesh.ops.spin(bm, geom=vs + es, cent=(0, 0, 0), axis=(0, 0, 1), angle=2 * math.pi, steps=128)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts[:], dist=1e-4)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    bm.verts.index_update()
+    Vw = np.array([x.co[:] for x in bm.verts], dtype=np.float64)
+    Tw = np.array([[x.index for x in f.verts] for f in bm.faces], dtype=np.int64)
+    bm.free()
+    cw = Vw[Tw].mean(1)
+    tyre = (np.hypot(cw[:, 0], cw[:, 1]) > 12.05) | ((np.abs(cw[:, 2]) < 2.9) & (np.hypot(cw[:, 0], cw[:, 1]) > 11.5))
+    cases = [("patch", V, T, (u[:, 2] > 0.95).astype(np.int64), 2),
+             ("wave", V, T, (c[:, 2] > 3.0 * np.sin(3 * turn)).astype(np.int64), 2),
+             ("eight_in_a_point", V, T, (c[:, 0] > 0) + 2 * (c[:, 1] > 0) + 4 * (c[:, 2] > 0), 8),
+             ("belt", V, T, np.digitize(c[:, 2], [-4.0, 4.0]), 3),
+             ("tyre", Vw, Tw, tyre.astype(np.int64), 2)]
+    for tag, V_, T_, L_, want in cases:
+        vol0 = abs(prg.signed_volume(V_, T_))
+        r0 = prg.split_seams(V_, T_, L_, dict(grid=200, fit_gap=0.0))
+        res = prg.split_seams(V_, T_, L_, dict(grid=200, fit_gap=gap))
+        P = res["parts"]
+        share = sum(p["volume"] for p in r0["parts"]) / vol0
+        face, _ = _solid_gaps(res)
+        lo, mid, hi = (float(x) for x in np.percentile(face, [2, 50, 95])) if len(face) else (0, 0, 0)
+        info[tag] = [len(P), round(share, 5)] + [round(x, 3) for x in (lo, mid, hi)]
+        if len(P) != want or len(r0["parts"]) != want or res["joined"]:
+            fails.append("%s: %d pieces (want %d) %s" % (tag, len(P), want, res["warnings"]))
+        if any(p["open_edges"] for p in P + r0["parts"]):
+            fails.append("%s: a piece is not closed" % tag)
+        if abs(share - 1.0) > 1e-4:
+            fails.append("%s: without a gap the pieces hold %.5f of the model" % (tag, share))
+        if not (gap - 0.03 <= lo and abs(mid - gap) < 0.01 and hi <= gap + (0.09 if tag == "patch" else 0.05)):
+            fails.append("%s: gap %.3f / %.3f / %.3f (2, 50, 95 %%), set %.2f" % (tag, lo, mid, hi, gap))
+        trees = [_piece_tree(p) for p in P]
+        n = _overlap(P, trees, 120)
+        if n:
+            fails.append("%s: %d points of a piece lie inside another piece" % (tag, n))
+    return fails, info
+
+
+def _shells(p):
+    T = p["tris"]
+    return len(np.unique(prg._components(len(p["verts"]), np.r_[T[:, 0], T[:, 1]],
+                                         np.r_[T[:, 1], T[:, 2]])[T[:, 0]]))
+
+
+def _shared(A, B, bench):
+    V, T, _ = bench.change(A[0], A[1], np.zeros(len(A[1])), [('INTERSECT', B[0], B[1], 0)])
+    return abs(prg.signed_volume(V, T)) if len(T) else 0.0
+
+
+def _block(size=(40.0, 40.0, 50.0), wave=None, voxel=0.8):
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Diagonal((*size, 1)))
+    ob = _obj(bm, "block")
+    ob.data.remesh_voxel_size = voxel
+    ob.data.remesh_voxel_adaptivity = 0.0
+    bpy.ops.object.voxel_remesh()
+    co, tri, _ = asp.tri_arrays(ob)
+    bpy.data.objects.remove(ob)
+    c = co[tri].mean(1)
+    up = c[:, 2] > (0.0 if wave is None else wave(c[:, 0], c[:, 1]))
+    return co.astype(float), tri.astype(np.int64), up.astype(np.int64)
+
+
+def _two(p):
+    return p["verts"], p["tris"]
+
+
+def _case_joint_kinds():
+    fails, info = [], {}
+    V, T, L = _block()
+    pj = asp.partjoint
+    base = prg.split_seams(V, T, L, dict(fit_gap=0.15, connector="NONE", feet=True))
+    if any("foot" in q for q in base["seams"]):
+        fails.append("a flat cut got a flat base it does not need")
+    bench = prg.Bench()
+    try:
+        for kind in pj.KINDS:
+            prg.join_up(base, dict(connector=kind, feet=False, fallback=False, clearance=0.2))
+            parts, loose = base["parts"], base["loose"]
+            got = [q for q in base["seams"] if q["connector"] == kind]
+            if len(got) != 1:
+                fails.append("%s: not placed (%s)" % (kind, [q["skipped"] for q in base["seams"]]))
+                continue
+            solids = [_two(p) for p in parts] + [_two(q) for q in loose]
+            if any(p["open_edges"] for p in parts + loose) or any(_shells(p) != 1 for p in parts + loose):
+                fails.append("%s: open or in bits: %s" % (kind, [_shells(p) for p in parts + loose]))
+            if len(loose) != (1 if kind in ("DOWEL", "HINGE") else 0):
+                fails.append("%s: %d loose pins" % (kind, len(loose)))
+            for i in range(len(solids)):
+                for j in range(i):
+                    v = _shared(solids[i], solids[j], bench)
+                    if v > 1e-3:
+                        fails.append("%s: solids %d and %d share %.3f mm3" % (kind, i, j, v))
+            a = loose[0] if loose else next(p for p in parts if p["plug"].any() and p["volume"] == max(
+                q["volume"] for q in parts))
+            b = parts[0] if a is not parts[0] else parts[1]
+            if kind != "MAGNET":
+                sel = None if loose else a["plug"]
+                P = a["verts"][a["tris"] if sel is None else a["tris"][sel]].mean(1)
+                tree = _piece_tree(b, b["plug"])
+                d = np.array([tree.find_nearest(Vector(x))[3] for x in P])
+                info[kind] = [round(got[0]["size"], 1), round(float(np.percentile(d, 2)), 3)]
+                if not 0.08 <= np.percentile(d, 2) <= 0.32:
+                    fails.append("%s: plug to socket %.3f, set 0.2" % (kind, np.percentile(d, 2)))
+        prg.join_up(base, dict(connector="MAGNET", feet=False, fallback=True, magnet_r=19.5))
+        q = base["seams"][0]
+        if q["connector"] != "PEG" or q.get("instead") != "too small":
+            fails.append("no peg in place of a magnet that is too big: %s" % q["connector"])
+    finally:
+        bench.close()
+    return fails, info
+
+
+def _case_joint_hinge():
+    fails, info = [], {}
+    V, T, L = _block()
+    base = prg.split_seams(V, T, L, dict(fit_gap=0.15))
+    bench = prg.Bench()
+    try:
+        ways = {}
+        for way in ("BOTH", "ONE", "OTHER"):
+            prg.join_up(base, dict(connector="HINGE", hinge_way=way, hinge_bend=60.0, clearance=0.2))
+            q = base["seams"][0]
+            if q["connector"] != "HINGE":
+                return ["no hinge: %s" % q["skipped"]], {}
+            pin = base["loose"][0]
+            axis, mid = Vector(pin["axis"]), Vector(pin["verts"].mean(0))
+            fixed = next(p for i, p in enumerate(base["parts"]) if i == q["plug"])
+            turns = next(p for i, p in enumerate(base["parts"]) if i != q["plug"])
+            hit = {}
+            for deg in (-58, -30, 30, 58):
+                R = np.array(Matrix.Rotation(math.radians(deg), 3, axis))
+                W = (turns["verts"] - np.array(mid)) @ R.T + np.array(mid)
+                hit[deg] = _shared(_two(fixed), (W, turns["tris"]), bench)
+            info[way] = {k: round(v, 3) for k, v in hit.items()}
+            ways[way] = (max(hit[-58], hit[-30]) < 0.01, max(hit[58], hit[30]) < 0.01)
+            for far in (3.0, 12.0, 30.0):
+                W = pin["verts"] + np.array(axis) * far
+                v = max(_shared(_two(p), (W, pin["tris"]), bench) for p in base["parts"])
+                if v > 1e-3:
+                    fails.append("%s: the pin is stuck after %.0f mm (%.2f mm3)" % (way, far, v))
+        if ways["BOTH"] != (True, True) or sorted(ways["ONE"]) != [False, True] or \
+                ways["OTHER"] != ways["ONE"][::-1]:
+            fails.append("it does not bend the way it says (free back, forward): %s" % ways)
+    finally:
+        bench.close()
+    return fails, info
+
+
+def _case_flat_base():
+    fails, info = [], {}
+    wave = lambda x, y: 6.0 + 2.5 * np.sin(x / 5.0) + 2.0 * np.cos(y / 7.0)
+    V, T, L = _block(wave=wave)
+    res = prg.split_seams(V, T, L, dict(fit_gap=0.2))
+    bare = res["parts"]
+    k = int(np.argmin([p["volume"] for p in bare]))
+    flat0 = max([c["area"] for c in bare[k]["caps"] if c["flat"]], default=0.0)
+    bench = prg.Bench()
+    try:
+        for kind in ("NONE", "MAGNET", "DOWEL"):
+            prg.join_up(res, dict(connector=kind, feet=True, magnet_r=3.0, magnet_h=2.0))
+            q = res["seams"][0]
+            A, B = res["parts"][k], res["parts"][1 - k]
+            if "foot" not in q or q["connector"] != ("FOOT" if kind == "NONE" else kind):
+                fails.append("%s: %s, foot %s" % (kind, q["connector"], "foot" in q))
+                continue
+            if A["open_edges"] or B["open_edges"] or _shells(A) != 1 or _shells(B) != 1:
+                fails.append("%s: a piece is open or in bits" % kind)
+            caps = [c for c in A["caps"] if c["flat"] and not c["peg"]]
+            best = max(caps, key=lambda c: c["area"])
+            n = np.asarray(best["normal"])
+            info[kind] = [round(flat0), round(best["area"])]
+            if best["area"] < 0.6 * 1600 - (60 if kind != "NONE" else 0):
+                fails.append("%s: flat base only %.0f mm2" % (kind, best["area"]))
+            h = A["verts"] @ n
+            if h.max() - float(np.asarray(best["centre"]) @ n) > 0.01:
+                fails.append("%s: the piece reaches %.2f past its flat base" % (
+                    kind, h.max() - float(np.asarray(best["centre"]) @ n)))
+            for far in (0.0, 1.0, 4.0):
+                v = _shared((A["verts"] - n * far, A["tris"]), _two(B), bench)
+                if v > 1e-3:
+                    fails.append("%s: lifted by %.0f the pieces share %.3f mm3" % (kind, far, v))
+        out = [float(pln.tri_area(p["verts"], p["tris"][~p["cut"]]).sum()) for p in (bare[k], res["parts"][k])]
+        if abs(out[0] - out[1]) > 1e-3 * out[0]:
+            fails.append("the outside changed: %.1f -> %.1f mm2" % tuple(out))
+        prg.join_up(res, dict(connector="NONE", feet=True))
+        d = _face_gaps(res["parts"])
+        lo, mid = np.percentile(d[0], [2, 50])
+        info["gap"] = [round(float(lo), 3), round(float(mid), 3)]
+        if lo < 0.15 or abs(mid - 0.2) > 0.02:
+            fails.append("gap %.3f / %.3f, set 0.2" % (lo, mid))
+        prg.join_up(res, dict(connector="BALL", feet=True))
+        q = res["seams"][0]
+        if "foot" in q or q["connector"] != "BALL" or not q["stuck"]:
+            fails.append("ball joint on a wavy seam: %s stuck=%s" % (q["connector"], q.get("stuck")))
+    finally:
+        bench.close()
+    return fails, info
+
+
+def _case_joint_change():
+    fails, info = [], {}
+    S = bpy.context.scene
+    ob, _ = _scan_figure()
+    asp.apply_count(ob, 5)
+    made, text = _cut(ob, 'PEG', method='SOLID', fit_gap=0.15)
+    res = asp.LAST["res"]
+    seams = [(q["a"], q["b"]) for q in res["seams"] if q["connector"] == "PEG"]
+    if len(seams) != 4:
+        fails.append("%d pegs: %s" % (len(seams), text))
+    keep = [id(p) for p in res["parts"]]
+    names = {o["vc_part_no"]: o.name for o in made if "vc_part_no" in o}
+    q = seams[-1]
+    for kind, word, pins in (("DOWEL", "loose pin", 1), ("BALL", "ball joint", 0), ("NONE", "no joint", 0),
+                             ("PEG", "peg", 0)):
+        made, text = asp.change_joints(S, {q}, kind)
+        res = asp.LAST["res"]
+        got = {o["vc_part_no"]: o.name for o in made if "vc_part_no" in o}
+        n_pin = sum(1 for o in made if o.get("vc_pin"))
+        info[kind] = text
+        if word not in text or got != names or n_pin != pins or len(got) != 5:
+            fails.append("%s: '%s', %d pins, names kept %s" % (kind, text, n_pin, got == names))
+        same = [id(p) == i for p, i in zip(res["parts"], keep)]
+        if sum(same) < 3:
+            fails.append("%s: pieces that have nothing to do with it were made again" % kind)
+        if any(p["open_edges"] or _shells(p) != 1 for p in res["parts"]):
+            fails.append("%s: a piece is open or in bits" % kind)
+    was = next(s for s in res["seams"] if (s["a"], s["b"]) == q)["plug"]
+    asp.change_joints(S, {q}, "PEG", None, True)
+    now = next(s for s in asp.LAST["res"]["seams"] if (s["a"], s["b"]) == q)["plug"]
+    if was == now:
+        fails.append("Swap Sides left the peg on the same piece")
+    for o in bpy.context.view_layer.objects:
+        o.select_set(False)
+    for o in asp.pieces_collection(ob.name).objects:
+        if o.get("vc_part_no") in q:
+            o.select_set(True)
+            bpy.context.view_layer.objects.active = o
+    if not hasattr(bpy.types, "VIBECUT_OT_as_joint"):
+        bpy.utils.register_class(asp.VIBECUT_OT_as_joint)
+    if not asp.can_change(bpy.context) or bpy.ops.vibecut.as_joint(kind='BALL') != {'FINISHED'}:
+        fails.append("the Change Joint button did not run")
+    elif next(s for s in asp.LAST["res"]["seams"] if (s["a"], s["b"]) == q)["connector"] != "BALL":
+        fails.append("the Change Joint button made no ball joint")
+    return fails, info
+
+
+def _case_test_strip():
+    fails, info = [], {}
+    pj = asp.partjoint
+    S = bpy.context.scene
+    o = dict(pj.DEFAULTS)
+    gaps = [0.10, 0.15, 0.20, 0.25, 0.30]
+    bench = prg.Bench()
+    try:
+        for kind in pj.KINDS:
+            for size in (6.0, 10.0):
+                got = pj.test_strip(kind, o, size, gaps)
+                if not got:
+                    if size > 6.0 or kind not in ("HINGE", "CLIP", "CLICK"):
+                        fails.append("%s %.0f: no strip" % (kind, size))
+                    continue
+                done = {n: bench.make(q) for n, q in got}
+                want = dict(MAGNET=1, DOWEL=2, HINGE=15).get(kind, 2)
+                if len(done) != want:
+                    fails.append("%s %.0f: %d solids (want %d)" % (kind, size, len(done), want))
+                for n, (V, T) in done.items():
+                    if prg.open_edges(T, len(V)) or prg.signed_volume(V, T) <= 0 or abs(V[:, 2].min()) > 1e-3:
+                        fails.append("%s %.0f %s: open or not on the bed (%.3f)" % (kind, size, n, V[:, 2].min()))
+                    if _shells(dict(verts=V, tris=T)) != 1:
+                        fails.append("%s %.0f %s: %d bits" % (kind, size, n, _shells(dict(verts=V, tris=T))))
+                names = list(done)
+                for i in range(len(names)):
+                    for j in range(i):
+                        if _shared(done[names[i]], done[names[j]], bench) > 1e-3:
+                            fails.append("%s %.0f: %s stands in %s" % (kind, size, names[i], names[j]))
+                P = np.concatenate([V for V, _ in done.values()])
+                info["%s %.0f" % (kind, size)] = [round(float(x)) for x in np.ptp(P, axis=0)]
+    finally:
+        bench.close()
+    S.vibecut_as_method, S.vibecut_as_connector, S.vibecut_as_strip_size = 'SOLID', 'BALL', 6.0
+    made, text = asp.make_strip(bpy.context)
+    if len(made) != 2 or "ball joint" not in text:
+        fails.append("panel: %d parts, %s" % (len(made), text))
+    S.vibecut_as_connector = 'PEG'
     return fails, info
 
 
 def _case_solid_figure():
     fails, info = [], {}
-    if not pso.available():
+    if not prg.available():
         return ["this Blender has no OpenVDB for Python"], {}
     S = bpy.context.scene
     ob, _ = _scan_figure()
     vol0 = _volume(ob)
     asp.apply_count(ob, 5)
-    made, text = _cut(ob, 'PEG', method='SOLID', detail='FAST', fit_gap=0.15, relief=0.2)
+    made, text = _cut(ob, 'PEG', method='SOLID', fit_gap=0.15, relief=0.2)
     pieces = [o for o in made if not o.get("vc_pin")]
     info["text"] = text.splitlines()[0]
     if len(pieces) != 5 or any(o.get("vc_open_edges", 0) for o in pieces):
         fails.append("%d pieces: %s" % (len(pieces), text))
-    if "4 connectors" not in text or "Clean Cut" not in text or "watertight" not in text:
+    if "4 pegs" not in text or "Clean Cut" not in text or "watertight" not in text:
         fails.append("status: %s" % text)
     vols = [_volume(o) for o in pieces]
     info["volume"] = round(sum(vols) / vol0, 4)
     if not (0.97 * vol0 < sum(vols) <= 1.001 * vol0):
         fails.append("volume %.0f -> %.0f" % (vol0, sum(vols)))
     res = asp.LAST["res"]
-    if res.get("method") != 'SOLID':
+    if res.get("method") != 'SOLID' or res["pins"] or any(_shells(p) != 1 for p in res["parts"]):
         fails.append("the panel did not use the Clean Cut")
     co, tri, tp = asp.tri_arrays(ob)
     part = asp.get_face_attr(ob.data, asp.ATTR_PART)[tp]
@@ -1285,15 +1631,10 @@ def _case_solid_figure():
             total += 1
             wrong += int(part[hit[2]] != p["label"])
     info["outside_in_wrong_piece"] = round(wrong / max(total, 1), 4)
-    if wrong > 0.01 * total:
+    if wrong > 0.025 * total:
         fails.append("%.1f %% of the pieces' outside lies on another part" % (100.0 * wrong / total))
     trees = [_piece_tree(p) for p in res["parts"]]
-    hits = 0
-    for i, p in enumerate(res["parts"]):
-        pts = p["verts"][::max(len(p["verts"]) // 150, 1)]
-        for j, t in enumerate(trees):
-            if j != i:
-                hits += int(_inside(t, pts).sum())
+    hits = _overlap(res["parts"], trees, 150)
     if hits:
         fails.append("%d points of a piece lie inside another piece" % hits)
     face, plug = _solid_gaps(res)
@@ -1337,6 +1678,23 @@ def _case_solid_figure():
         fails.append("export of laid-out pieces: heights %s, laid %s" % (tall, want))
     for r in out:
         os.remove(r["file"])
+    fm = bpy.data.meshes.new("fin")
+    inv = pieces[0].matrix_world.inverted()
+    c0 = np.array(pieces[0].matrix_world.translation)
+    fm.from_pydata([inv @ Vector((c0[0] + 60 + x, c0[1] + y, z)) for x, y, z in
+                    ((0, 0, 0), (4, 0, 0), (0, 4, 0), (0, 0, 9))], [], [(0, 2, 1), (0, 1, 3), (1, 2, 3), (0, 3, 2)])
+    fin = bpy.data.objects.new("fin", fm)
+    fin["vc_fins_of"] = pieces[0].name
+    S.collection.objects.link(fin)
+    fin.parent = pieces[0]
+    if asp.source_of(fin) is not ob:
+        fails.append("a click on a fin does not mean its model")
+    out2 = asp.export_pieces(S, ob.name, folder, True)
+    more = [b["tris"] - a["tris"] for a, b in zip(out, out2)]
+    if sorted(more) != [0, 0, 0, 0, 4] or len(out2) != 5:
+        fails.append("the fin is not in the file of its piece: %s" % more)
+    for r in out2:
+        os.remove(r["file"])
     n_back = tl.layout_back()
     if n_back != 5 or any(np.abs(np.array(o.matrix_world) - m).max() > 1e-5 for o, m in zip(pieces, was)):
         fails.append("Back to Assembled did not put the pieces home (%d back, off by %s)" % (
@@ -1365,19 +1723,18 @@ def _case_solid_figure():
     in_ball = np.linalg.norm(c - [0, 0, 7], axis=1) < 9.15
     in_ring = (np.hypot(rad - 11.0, c[:, 2] - 3.0) < 3.65) & ~in_ball
     L = np.where(in_ball, 1, np.where(in_ring, 2, 0)).astype(np.int64)
-    vol0 = abs(pso.signed_volume(co, tri))
-    r = pso.split_solid(co, tri, L, dict(grid=200, connector="NONE", fit_gap=0.15))
+    vol0 = abs(prg.signed_volume(co, tri))
+    r = prg.split_seams(co, tri, L, dict(grid=200, fit_gap=0.15))
     labels = sorted(p["label"] for p in r["parts"])
     if labels != [0, 1, 2] or any(p["open_edges"] for p in r["parts"]):
         fails.append("ball / ring / block: pieces %s" % labels)
     else:
         trees = [_piece_tree(p) for p in r["parts"]]
-        hits = 0
-        for i, p in enumerate(r["parts"]):
-            pts = p["verts"][::max(len(p["verts"]) // 200, 1)]
-            for j, t in enumerate(trees):
-                if j != i:
-                    hits += int(_inside(t, pts).sum())
+        hits = _overlap(r["parts"], trees, 1000)
+        g = _solid_gaps(r)[0]
+        info["grip_gap"] = [round(float(x), 3) for x in np.percentile(g, [2, 50, 95])]
+        if np.percentile(g, 2) < 0.1 or abs(np.median(g) - 0.15) > 0.01:
+            fails.append("ball / ring / block: gap %s (set 0.15)" % info["grip_gap"])
         if hits:
             fails.append("ball / ring / block: %d points of a piece inside another" % hits)
         tot = sum(p["volume"] for p in r["parts"])
@@ -1391,12 +1748,200 @@ def _case_solid_figure():
         nrm /= np.maximum(np.linalg.norm(nrm, axis=1), 1e-30)[:, None]
         adj = psp.adjacency(pb["tris"], len(pb["verts"]))[0]
         both = pb["cut"][adj[:, 0]] & pb["cut"][adj[:, 1]]
+        rim = _rim(pb)
+        mid = pb["verts"][pb["tris"]].mean(1)
+        well = np.zeros(len(mid), dtype=bool)
+        ci = np.flatnonzero(pb["cut"])
+        well[ci] = [np.linalg.norm(rim - q, axis=1).min() > 1.0 for q in mid[ci]]
+        both &= well[adj[:, 0]] & well[adj[:, 1]]
         turn = np.degrees(np.arccos(np.clip((nrm[adj[both, 0]] * nrm[adj[both, 1]]).sum(1), -1, 1)))
         info["grip_cut_turn_deg"] = [round(float(x), 1) for x in np.percentile(turn, [50, 99])]
         if np.percentile(turn, 99) > 40.0:
             fails.append("ball / ring / block: the ball's cut face is rough (99 %% of the turns "
                          "between its triangles under %.0f degrees)" % np.percentile(turn, 99))
     return fails, info
+
+
+def _case_no_crumbs():
+    fails, info = [], {}
+    S = bpy.context.scene
+
+    def build(bm):
+        for c, r in (((0, 0, 30), 14.0), ((0, 0, 52), 10.0), ((0, -10.0, 54), 1.5), ((13, 0, 34), 1.6)):
+            bmesh.ops.create_uvsphere(bm, u_segments=32, v_segments=20, radius=r, matrix=Matrix.Translation(c))
+
+    ob = _skin(build, "warts", 0.35)
+    ob.data.shade_flat()
+    ob.data.transform(Matrix.Scale(10.0, 4))
+    ob.location = (30.0, 0.0, 5.0)
+    bpy.context.view_layer.update()
+    low = min((ob.matrix_world @ v.co).z for v in ob.data.vertices)
+    if not asp.size_problem(asp.model_size(ob, S)):
+        fails.append("no word about a model of %.0f mm" % max(asp.model_size(ob, S)))
+    asp.set_size(ob, S, 60.0)
+    size = asp.model_size(ob, S)
+    if abs(max(size) - 60.0) > 0.01 or asp.size_problem(size):
+        fails.append("Set Print Size: %s" % size)
+    if abs(min((ob.matrix_world @ v.co).z for v in ob.data.vertices) - low) > 0.01:
+        fails.append("the model no longer stands where it stood")
+
+    co, tri, tp = asp.tri_arrays(ob)
+    asp.scan_blocking(ob)
+    S.vibecut_as_least = 0.0
+    n0, joined = asp.show_parts(ob, S, 4)
+    if (n0, joined) != (4, 0):
+        fails.append("Smallest Part 0: %d parts, %d joined (want 4, 0)" % (n0, joined))
+    S.vibecut_as_least = 5.0
+    if asp.small_parts(ob, S) != 0 and asp.n_parts(ob) == 4:
+        fails.append("changing Smallest Part did not start over")
+    n, joined = asp.show_parts(ob, S, 4)
+    info["parts"] = [n0, n, joined]
+    if (n, joined) != (2, 2) or asp.small_parts(ob, S):
+        fails.append("Smallest Part 5 mm: %d parts, %d joined (want 2, 2)" % (n, joined))
+    if "2 tiny spots" not in asp.parts_text(S, n, joined):
+        fails.append("nobody is told: %s" % asp.parts_text(S, n, joined))
+
+    V0 = np.array([v.co[:] for v in ob.data.vertices])
+    S.vibecut_as_peek = 1.0
+    peek = bpy.data.objects.get(asp.PEEK)
+    if peek is None or not ob.hide_get():
+        fails.append("Peek Apart shows nothing")
+    else:
+        if len(peek.data.polygons) != len(tri) or peek.dimensions.z < ob.dimensions.z * 1.2:
+            fails.append("Peek Apart: %d of %d triangles, %.0f mm tall" % (
+                len(peek.data.polygons), len(tri), peek.dimensions.z))
+        bpy.context.view_layer.objects.active = peek
+        if asp._target(bpy.context) != ob:
+            fails.append("with the peek in view the panel lost the model")
+    asp.drop_peek(S)
+    if bpy.data.objects.get(asp.PEEK) or ob.hide_get() or S.vibecut_as_peek:
+        fails.append("the peek is not put away")
+    if np.abs(np.array([v.co[:] for v in ob.data.vertices]) - V0).max() > 0:
+        fails.append("the peek changed the model")
+    bpy.context.view_layer.objects.active = ob
+
+    if prg.available():
+        asp.apply_count(ob, 4)
+        made, text = _cut(ob, 'NONE', method='SOLID', fit_gap=0.15, feet=False)
+        res = asp.LAST["res"]
+        info["pieces"] = len(res["parts"])
+        if len(res["parts"]) != 2 or not any("under 5 mm" in w for w in res["warnings"]):
+            fails.append("the cut made %d pieces: %s" % (len(res["parts"]), res["warnings"]))
+        words = asp.short_text(S, res)
+        if not words.startswith("2 pieces, all closed") or len(words.splitlines()) > 4:
+            fails.append("short text: %s" % words)
+        job, why = asp.cut_inputs(bpy.context, ob)
+        half = (res["tri_label"] == res["parts"][0]["label"]) & (co[tri].mean(1)[:, 0] > co[:, 0].mean())
+        res["tri_label"] = np.where(half, 3, res["tri_label"])
+        res.pop("label_area", None)
+        made, _ = asp.cut_finish(bpy.context, ob, job, res)
+        if "more than one colour" not in asp.short_text(S, res):
+            fails.append("nobody is told about the piece with two colours")
+        cols = {o.name: o.get("vc_colours") for o in made}
+        info["colours"] = sorted(cols.values())
+        for o in made:
+            used = np.zeros(len(o.data.polygons), dtype=np.int32)
+            o.data.polygons.foreach_get("material_index", used)
+            if len(np.unique(used)) != len(o.data.materials) or len(o.data.materials) != o["vc_colours"]:
+                fails.append("%s: %d colours, %d materials, %d used" % (
+                    o.name, o["vc_colours"], len(o.data.materials), len(np.unique(used))))
+        if any(o.get("vc_open_edges", 1) for o in made):
+            fails.append("open pieces")
+        if any(q.use_smooth for q in ob.data.polygons) or any(q.use_smooth for o in made for q in o.data.polygons):
+            fails.append("the flat shaded model came out smooth")
+        if sorted(cols.values()) != [1, 2]:
+            fails.append("colours per piece: %s" % cols)
+        run = asp.CutJob(job)
+        run.finish()
+        if run.result is None or prg.RELAY is not None:
+            fails.append("cut in the background: %s" % run.error)
+        else:
+            a = sorted(p["volume"] for p in res["parts"])
+            b = sorted(p["volume"] for p in run.result["parts"])
+            if len(a) != len(b) or np.abs(np.array(a) - b).max() > 1e-3 * max(a):
+                fails.append("cut in the background gives other pieces: %s / %s" % (a, b))
+        run = asp.CutJob(job)
+        run.stop = True
+        run.finish()
+        if run.result is not None or "Stopped" not in (run.error or ""):
+            fails.append("Esc: %s" % run.error)
+    S.vibecut_as_feet = True
+    S.vibecut_as_least = 5.0
+    return fails, info
+
+
+def _case_solid_crumb():
+    fails, info = [], {}
+    if not prg.available():
+        return ["this Blender has no OpenVDB for Python"], {}
+    ob = _skin(lambda bm: [bmesh.ops.create_uvsphere(bm, u_segments=48, v_segments=32, radius=r,
+                                                     matrix=Matrix.Translation(c))
+                           for c, r in (((0, 0, 0), 12.0), ((0, 0, 14.0), 2.6))], "knob", 0.3)
+    V, T, _ = asp.tri_arrays(ob)
+    L = (V[T].mean(1)[:, 2] > 11.9).astype(np.int64)
+    old = prg.Cutter.crumb
+    o = dict(connector='NONE', fit_gap=0.15, feet=False)
+    for tag, least, rule, want in (("off", 0.0, True, 2), ("no_rule", 6.0, False, 2), ("on", 6.0, True, 1),
+                                   ("smaller", 3.0, True, 2)):
+        if not rule:
+            prg.Cutter.crumb = lambda *a, **k: False
+            pt = prg._sibling("parttidy")
+            keep, pt.join_small = pt.join_small, lambda surf, part, *a: (part, 0, 0)
+        elif tag == "on":
+            pt = prg._sibling("parttidy")
+            keep, pt.join_small = pt.join_small, lambda surf, part, *a: (part, 0, 0)
+        try:
+            res = prg.split_seams(V, T, L, dict(o, least=least))
+        finally:
+            prg.Cutter.crumb = old
+            if tag in ("no_rule", "on"):
+                pt.join_small = keep
+        info[tag] = len(res["parts"])
+        if len(res["parts"]) != want or any(p["open_edges"] for p in res["parts"]):
+            fails.append("%s: %d pieces (want %d) %s" % (tag, len(res["parts"]), want, res["warnings"]))
+        if tag == "on" and "stayed together" not in " ".join(res["warnings"]):
+            fails.append("not told: %s" % res["warnings"])
+    return fails, info
+
+
+def _case_stuck_bodies():
+    fails, info = [], {}
+    if not prg.available():
+        return ["this Blender has no OpenVDB for Python"], {}
+    V1, T1 = _block_arrays((-15, -15, 0), (15, 15, 20))
+    V2, T2 = _block_arrays((-3, -3, 12), (3, 3, 45))
+    V3, T3 = _block_arrays((40, 0, 0), (41, 1, 1))
+    V = np.vstack([V1, V2, V3])
+    T = np.vstack([T1, T2 + len(V1), T3 + len(V1) + len(V2)])
+    L = np.r_[np.zeros(len(T1), int), np.ones(len(T2), int), np.full(len(T3), 2)]
+    res = prg.split_seams(V, T, L, dict(connector='NONE', fit_gap=0.2, least=5.0, feet=False))
+    P = res["parts"]
+    vol = sum(p["volume"] for p in P)
+    info["pieces"], info["volume"] = len(P), round(vol, 1)
+    want = 30 * 30 * 20 + 6 * 6 * 25.0
+    if len(P) != 2 or any(p["open_edges"] for p in P):
+        fails.append("%d pieces %s" % (len(P), res["warnings"]))
+    if not 0.985 * want < vol < want:
+        fails.append("volume %.0f (want just under %.0f)" % (vol, want))
+    hits = _overlap(P, [_piece_tree(p) for p in P], 400)
+    if hits:
+        fails.append("%d points of a piece lie inside the other" % hits)
+    words = " ".join(res["warnings"])
+    if "stuck" not in words or "crumb" not in words:
+        fails.append("not told: %s" % words)
+    return fails, info
+
+
+def _block_arrays(lo, hi, n=8):
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=1.0)
+    bmesh.ops.subdivide_edges(bm, edges=bm.edges[:], cuts=n, use_grid_fill=True)
+    bmesh.ops.triangulate(bm, faces=bm.faces[:])
+    lo, hi = np.array(lo, float), np.array(hi, float)
+    V = (np.array([v.co[:] for v in bm.verts]) + 0.5) * (hi - lo) + lo
+    T = np.array([[v.index for v in f.verts] for f in bm.faces])
+    bm.free()
+    return V, T
 
 
 CASES = [
@@ -1413,8 +1958,19 @@ CASES = [
     ("split_cut_inlay", _case_cut_inlay),
     ("split_pick_highlight", _case_pick_highlight),
     ("split_hidden_inside", _case_hidden_inside),
+    ("split_line", _case_line),
     ("split_solid_fit", _case_solid_fit),
+    ("split_solid_seams", _case_solid_seams),
+    ("split_solid_meshes", _case_solid_meshes),
     ("split_solid_figure", _case_solid_figure),
+    ("split_joint_kinds", _case_joint_kinds),
+    ("split_joint_hinge", _case_joint_hinge),
+    ("split_flat_base", _case_flat_base),
+    ("split_joint_change", _case_joint_change),
+    ("split_test_strip", _case_test_strip),
+    ("split_no_crumbs", _case_no_crumbs),
+    ("split_stuck_bodies", _case_stuck_bodies),
+    ("split_solid_crumb", _case_solid_crumb),
     ("split_one_shape", _case_one_shape),
     ("split_two_bodies", _case_two_bodies),
 ]

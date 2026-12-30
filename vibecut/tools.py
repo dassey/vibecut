@@ -980,6 +980,8 @@ def _set_status(ctx, lines):
     _props(ctx).status = " | ".join(lines)
 
 
+IN_PLACE_PROP = "vc_in_place"
+PREVIEW_PROP = "vc_wiggle_preview"
 EXPORT_MAX_BODIES = 200
 EXPORT_CRUMB = 0.02
 
@@ -1160,6 +1162,46 @@ def _safe_name(name):
     return out or "piece"
 
 
+FIN_PROP = "vc_fins_of"
+FIN_DOWN = "vc_fins_down"
+
+
+def fins_of(ob):
+    return [c for c in ob.children if c.type == 'MESH' and c.get(FIN_PROP) is not None]
+
+
+def drop_fins(objects):
+    n = 0
+    for ob in objects:
+        fins = fins_of(ob)
+        n += bool(fins)
+        for f in fins:
+            me = f.data
+            bpy.data.objects.remove(f)
+            if me.users == 0:
+                bpy.data.meshes.remove(me)
+    coll = bpy.data.collections.get("VibeCut Fins")
+    if coll is not None:
+        for f in [f for f in coll.objects if f.get(FIN_PROP) is not None and f.parent is None]:
+            bpy.data.objects.remove(f)
+        if not coll.objects:
+            bpy.data.collections.remove(coll)
+    return n
+
+
+def local_down(ob):
+    d = ob.matrix_world.to_3x3().transposed() @ Vector((0.0, 0.0, -1.0))
+    return d.normalized()
+
+
+def with_fins(ob, co, tri, dg):
+    for f in fins_of(ob):
+        c2, t2 = world_triangles(f, dg)
+        tri = np.concatenate([tri, t2 + len(co)])
+        co = np.concatenate([co, c2])
+    return co, tri
+
+
 def export_stls(objects, folder, scene, on_bed=True, bodies=True):
     os.makedirs(folder, exist_ok=True)
     mm = mm_per_unit(scene)
@@ -1171,7 +1213,11 @@ def export_stls(objects, folder, scene, on_bed=True, bodies=True):
         if not len(tri):
             continue
         co = co * mm
-        parts, note = split_bodies(co, tri) if bodies else ([tri], "")
+        fins = fins_of(ob)
+        parts, note = split_bodies(co, tri) if (
+            bodies and not fins and not ob.get(IN_PLACE_PROP)) else ([tri], "")
+        if any(local_down(ob).dot(Vector(f[FIN_DOWN])) < 0.9998 for f in fins if FIN_DOWN in f):
+            note = "turned after its fins were made. Add Fin Supports again"
         base = _safe_name(ob.name)
         for i, t in enumerate(parts):
             name = base if len(parts) == 1 else "%s_part_%02d_of_%02d" % (base, i + 1, len(parts))
@@ -1183,6 +1229,9 @@ def export_stls(objects, folder, scene, on_bed=True, bodies=True):
             v = co[t]
             if _volume(co, t) < 0:
                 v = v[:, ::-1]
+            for f in fins:
+                c2, t2 = world_triangles(f, dg)
+                v = np.concatenate([v, c2[t2] * mm])
             if on_bed:
                 flat = v.reshape(-1, 3)
                 lo, hi = flat.min(0), flat.max(0)
@@ -1203,6 +1252,8 @@ def export_candidates(ctx):
     obs = [o for o in ctx.selected_objects if o.type == 'MESH']
     if not obs:
         obs = [o for o in ctx.view_layer.objects if o.type == 'MESH' and o.visible_get()]
+    obs = {(o.parent or o) if o.get(FIN_PROP) is not None else o for o in obs}
+    obs = {o.get(PREVIEW_PROP) or o for o in obs if o.get("vc_wiggle_joint") is None}
     return sorted(obs, key=lambda o: o.name)
 
 
@@ -1459,7 +1510,7 @@ def layout_candidates(ctx, collection=""):
     skip = set(beds.objects) if beds else set()
     coll = bpy.data.collections.get(collection) if collection else None
     if coll is not None:
-        obs = [o for o in coll.objects if o.type == 'MESH']
+        obs = [o for o in coll.objects if o.type == 'MESH' and o.get(FIN_PROP) is None]
     else:
         obs = export_candidates(ctx)
     return [o for o in obs if o not in skip and len(o.data.polygons)]
@@ -1467,6 +1518,8 @@ def layout_candidates(ctx, collection=""):
 
 def print_layout(objects, scene, bed=(256.0, 256.0), gap=5.0, turn=True):
     mm = mm_per_unit(scene)
+    if turn:
+        drop_fins(objects)
     bpy.context.view_layer.update()
     dg = bpy.context.evaluated_depsgraph_get()
     items = []
@@ -1476,14 +1529,14 @@ def print_layout(objects, scene, bed=(256.0, 256.0), gap=5.0, turn=True):
             continue
         P = co * mm
         n, a = _normals_areas(P, tri)
-        if turn:
+        if turn and not ob.get(IN_PLACE_PROP):
             d, rate = best_down(P, tri, n, a)
             R = _turn_to_down(d)
             R = _turn_z(_spin_for_footprint((P @ R.T)[:, :2])) @ R
         else:
             R = np.eye(3)
             rate = rate_down(P, tri, n, a, np.array([0.0, 0.0, -1.0]))
-        Q = P @ R.T
+        Q = with_fins(ob, co, tri, dg)[0] * mm @ R.T
         items.append(dict(ob=ob, R=R, lo=Q.min(0), hi=Q.max(0), rate=rate,
                           turned=not np.allclose(R, np.eye(3), atol=1e-4)))
     placed = pack_on_beds([tuple((it["hi"] - it["lo"])[:2]) for it in items], bed, gap)
@@ -1520,8 +1573,22 @@ def print_layout(objects, scene, bed=(256.0, 256.0), gap=5.0, turn=True):
     return report
 
 
+def frame_objects(ctx, obs):
+    if bpy.app.background or ctx.area is None or ctx.area.type != 'VIEW_3D' or not obs:
+        return
+    region = next((r for r in ctx.area.regions if r.type == 'WINDOW'), None)
+    was = [o for o in ctx.view_layer.objects if o.select_get()]
+    for o in ctx.view_layer.objects:
+        o.select_set(o in obs)
+    with ctx.temp_override(area=ctx.area, region=region):
+        bpy.ops.view3d.view_selected()
+    for o in ctx.view_layer.objects:
+        o.select_set(o in was)
+
+
 def layout_back():
     n = 0
+    drop_fins([o for o in bpy.data.objects if o.get(LAYOUT_PROP) is not None])
     for ob in bpy.data.objects:
         m = ob.get(LAYOUT_PROP)
         if m is None:
@@ -1867,13 +1934,23 @@ class VIBECUT_OT_print_layout(bpy.types.Operator):
             "%d turned to print better. Tallest: %.0f mm." % (
                 turned, max(d["size"][2] for d in ps))]
         need = [d["name"] for d in ps if d["needs_help"]]
+        frame_objects(ctx, obs)
+        nxt = ""
         if need:
-            lines.append("%d may need supports or a brim: %s%s" % (
+            nxt = "Add Fin Supports, then "
+            lines.append("%d may need something to hold them up: %s%s" % (
                 len(need), ", ".join(need[:4]), " ..." if len(need) > 4 else ""))
+            if self.collection:
+                for o in ctx.view_layer.objects:
+                    o.select_set(o.name in need)
+                lines.append("They are selected (orange outline).")
         if rep["too_big"]:
             lines.append("Too big for the bed: %s" % ", ".join(rep["too_big"][:4]))
-        lines.append("Next: Export Each Piece as STL.")
-        _set_status(ctx, lines)
+        if self.collection and hasattr(ctx.scene, "vibecut_as_status"):
+            ctx.scene.vibecut_as_status = "\n".join(lines + ["Next: %sExport STLs." % nxt])
+            ctx.scene.vibecut_as_details = ""
+        else:
+            _set_status(ctx, lines + ["Next: %sExport Each Piece as STL." % nxt])
         self.report({'INFO'}, lines[0])
         return {'FINISHED'}
 
@@ -1891,7 +1968,9 @@ class VIBECUT_OT_print_layout_back(bpy.types.Operator):
             or any(o.get(LAYOUT_PROP) is not None for o in ctx.view_layer.objects))
 
     def execute(self, ctx):
+        obs = [o for o in ctx.view_layer.objects if o.get(LAYOUT_PROP) is not None]
         n = layout_back()
+        frame_objects(ctx, obs)
         _set_status(ctx, ["%d piece%s back where %s stood." % (
             n, "" if n == 1 else "s", "it" if n == 1 else "they")])
         return {'FINISHED'}
@@ -1936,6 +2015,8 @@ class VIBECUT_OT_export_stls(bpy.types.Operator):
             lines.append("Every piece is closed (watertight).")
         for note in sorted({"%s: %s" % (d["object"], d["note"]) for d in out if d["note"]}):
             lines.append(note)
+        if any(fins_of(o) for o in obs):
+            lines.append("The fins are in the files: turn supports OFF in your slicer.")
         if max(big["size"]) < 5.0:
             lines.append("WARNING: under 5 mm across. Scale the model first (Scale to Size).")
         _set_status(ctx, lines)
@@ -2151,6 +2232,7 @@ class VIBECUT_PT_tools(bpy.types.Panel):
 
 class VIBECUT_PT_tools_cleanup(_ToolsSection, bpy.types.Panel):
     bl_label = "Cleanup Steps"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_idname = "VIBECUT_PT_tools_cleanup"
     _icon = 'BRUSH_DATA'
 
@@ -2169,6 +2251,7 @@ class VIBECUT_PT_tools_cleanup(_ToolsSection, bpy.types.Panel):
 
 class VIBECUT_PT_tools_quads(_ToolsSection, bpy.types.Panel):
     bl_label = "Triangles -> Quads"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_idname = "VIBECUT_PT_tools_quads"
     _icon = 'MESH_GRID'
 
@@ -2216,6 +2299,7 @@ class VIBECUT_PT_tools_print(_ToolsSection, bpy.types.Panel):
 
 class VIBECUT_PT_tools_export(_ToolsSection, bpy.types.Panel):
     bl_label = "Print Layout & Export"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_idname = "VIBECUT_PT_tools_export"
     _icon = 'EXPORT'
 
@@ -2239,6 +2323,11 @@ class VIBECUT_PT_tools_export(_ToolsSection, bpy.types.Panel):
         r.operator("vibecut.print_layout", icon='MOD_ARRAY')
         c.operator("vibecut.print_layout_back", icon='LOOP_BACK')
         c.separator()
+        if hasattr(bpy.types, "VIBECUT_OT_fins_add") and __package__:
+            from . import fins
+            if not fins.draw(c, ctx):
+                return
+            c.separator()
         c.prop(p, "export_dir", text="")
         c.prop(p, "export_on_bed")
         c.prop(p, "export_bodies")
@@ -2274,6 +2363,7 @@ class VIBECUT_PT_tools_bevel(_ToolsSection, bpy.types.Panel):
 
 class VIBECUT_PT_tools_click_collapse(_ToolsSection, bpy.types.Panel):
     bl_label = "Click Collapse"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_idname = "VIBECUT_PT_tools_click_collapse"
     _icon = 'AUTOMERGE_ON'
 

@@ -2234,6 +2234,18 @@ def main():
         run_measure_cases(results)
     elif os.environ.get("VC_ONLY") == "split":
         run_split_cases(results)
+    elif os.environ.get("VC_ONLY") == "fins":
+        run_fin_cases(results)
+    elif os.environ.get("VC_ONLY") == "wiggle":
+        run_wiggle_cases(results)
+    elif os.environ.get("VC_ONLY") == "supports":
+        for run in (run_support_cases, run_scale_guard_case, run_dense_proxy_case, run_pins_case,
+                    run_heatmap_case, run_inverted_normals_case, run_clear_cases):
+            run(results)
+    elif os.environ.get("VC_ONLY") == "mesh":
+        for run in (run_flatten_case, run_line_shape_cases, run_bevel_case, run_detection_cases,
+                    run_quad_convert_case, run_big_organic_case):
+            run(results)
     else:
         _run_all(results)
     _finish(results)
@@ -2241,6 +2253,16 @@ def main():
 
 def run_split_cases(results):
     cases = _load("vibecut_autosplit_cases", os.path.join(HERE, "autosplit_cases.py"))
+    cases.run(results)
+
+
+def run_fin_cases(results):
+    cases = _load("vibecut_fin_cases", os.path.join(HERE, "fin_cases.py"))
+    cases.run(results)
+
+
+def run_wiggle_cases(results):
+    cases = _load("vibecut_wiggle_cases", os.path.join(HERE, "wiggle_cases.py"))
     cases.run(results)
 
 
@@ -2263,6 +2285,8 @@ def _run_all(results):
     run_measure_cases(results)
     run_big_organic_case(results)
     run_hinge_cases(results)
+    run_fin_cases(results)
+    run_wiggle_cases(results)
 
 
 def _finish(results):

@@ -131,6 +131,7 @@ def _ensure_lookup(bm):
 
 
 class PrimitiveSoup:
+
     CHUNK = 250
 
     def __init__(self):

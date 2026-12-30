@@ -1,7 +1,7 @@
 bl_info = {
     "name":        "VibeCut - Articulated Print Prep",
     "author":      "DIY",
-    "version":     (1, 0, 0, 47),
+    "version":     (1, 0, 0, 53),
     "blender":     (5, 1, 0),
     "location":    "View3D > N-Panel > VibeCut",
     "description": "Prepare organic meshes for articulated 3D printing with ball and socket joints",
@@ -12,7 +12,8 @@ import bpy
 from . import (geometry, placement_tool, panels, joints, gizmos,
                detection, geodesic, supports, mesh_tools, auto_detect,
                tools, click_collapse, hinge, measure,
-               partscan, partsplit, autosplit)
+               partscan, partsplit, partline, parttidy, partfoot, partjoint,
+               partseam, autosplit, finshape, fins, wigglejoint, wiggle)
 
 def _reload_modules():
     import importlib
@@ -32,7 +33,16 @@ def _reload_modules():
     importlib.reload(measure)
     importlib.reload(partscan)
     importlib.reload(partsplit)
+    importlib.reload(partline)
+    importlib.reload(parttidy)
+    importlib.reload(partfoot)
+    importlib.reload(partjoint)
+    importlib.reload(partseam)
     importlib.reload(autosplit)
+    importlib.reload(finshape)
+    importlib.reload(fins)
+    importlib.reload(wigglejoint)
+    importlib.reload(wiggle)
 
 if "bpy" in dir():
     _reload_modules()
@@ -59,8 +69,12 @@ def register():
     detection.register_props()
     tools.register_props()
     tools.register()
+    fins.register_props()
+    fins.register()
     autosplit.register_props()
     autosplit.register()
+    wiggle.register_props()
+    wiggle.register()
     hinge.register_props()
     hinge.register()
     placement_tool.register()
@@ -84,8 +98,12 @@ def unregister():
     placement_tool.unregister()
     hinge.unregister()
     hinge.unregister_props()
+    wiggle.unregister()
+    wiggle.unregister_props()
     autosplit.unregister()
     autosplit.unregister_props()
+    fins.unregister()
+    fins.unregister_props()
     tools.unregister()
     tools.unregister_props()
     detection.unregister_props()

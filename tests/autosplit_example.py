@@ -121,23 +121,24 @@ def main():
     print("SCAN %s" % json.dumps(result), flush=True)
 
     count = count or suggest
+    S.vibecut_as_least = float(opt.get("least", S.vibecut_as_least))
     extra = [int(x) for x in opt.get("counts", "").split(",") if x]
     for k in extra + [count]:
-        n = asp.apply_count(ob, k)
+        n, joined = asp.show_parts(ob, S, k)
         shots(os.path.join(out, "parts_%03d" % n), [ob], 'VERTEX')
-    result["parts"] = n
+    result.update(parts=n, small_spots_joined=joined)
 
     if opt.get("cut", "1") != "0" and n > 1:
         S.vibecut_as_connector = opt.get("connector", "PEG")
         S.vibecut_as_method = opt.get("method", S.vibecut_as_method)
-        S.vibecut_as_detail = opt.get("detail", S.vibecut_as_detail)
         S.vibecut_as_fit_gap = float(opt.get("gap", S.vibecut_as_fit_gap))
+        S.vibecut_as_feet = opt.get("feet", "1") != "0"
         S.vibecut_as_relief = float(opt.get("trim", S.vibecut_as_relief))
-        result.update(method=asp.cut_method(S), detail=S.vibecut_as_detail)
+        result.update(method=asp.cut_method(S))
         t0 = time.time()
         made, text = asp.cut_model(bpy.context, ob)
         pieces = [o for o in made if not o.get("vc_pin")]
-        result.update(cut_seconds=round(time.time() - t0, 1), text=text,
+        result.update(cut_seconds=round(time.time() - t0, 1), short_text=asp.short_text(S, asp.LAST["res"]), text=text,
                       pieces=len(pieces), pins=len(made) - len(pieces),
                       open_pieces=sum(1 for o in pieces if o.get("vc_open_edges", 0)))
         print("CUT %s" % json.dumps(result), flush=True)
