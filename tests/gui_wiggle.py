@@ -81,7 +81,7 @@ def start():
 def tab():
     win, area, region = env()
     ui = next(r for r in area.regions if r.type == 'UI')
-    ui.active_panel_category = "VibeCut"
+    ui.active_panel_category = "Cut"
     for c in [c for c in vibecut.autosplit._classes + tl._classes + vibecut.panels.classes
               if issubclass(c, bpy.types.Panel)]:
         if getattr(c, "bl_parent_id", "") == "" and c.is_registered:

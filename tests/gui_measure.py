@@ -92,7 +92,7 @@ def look_at(area, centre, dist, rot=(1.1, 0.0, 0.65)):
     return rv3d
 
 
-def open_tab(name="VibeCut"):
+def open_tab(name="Quick"):
     wm, win, area, region = env()
     ui = next(r for r in area.regions if r.type == 'UI')
     x = ui.x + ui.width - 9

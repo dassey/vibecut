@@ -2171,15 +2171,18 @@ class VIBECUT_OT_tool_thin_walls(_EditTool):
         return {'FINISHED'}
 
 
-class _ToolsSection:
+class _TabPanel:
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "VibeCut"
-    bl_parent_id = "VIBECUT_PT_tools"
     _icon = 'NONE'
 
     def draw_header(self, ctx):
         self.layout.label(icon=self._icon)
+
+
+class _ToolsSection(_TabPanel):
+    bl_category = "Clean"
+    bl_parent_id = "VIBECUT_PT_tools"
 
 
 def _edit_hint(layout, ctx):
@@ -2188,11 +2191,12 @@ def _edit_hint(layout, ctx):
 
 
 class VIBECUT_PT_tools(bpy.types.Panel):
-    bl_label = "Tools"
+    bl_label = "Clean Up"
     bl_idname = "VIBECUT_PT_tools"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "VibeCut"
+    bl_category = "Clean"
+    bl_order = 1
 
     def draw(self, ctx):
         L = self.layout
@@ -2277,10 +2281,11 @@ class VIBECUT_PT_tools_quads(_ToolsSection, bpy.types.Panel):
         c.operator("vibecut.tool_smooth", icon='MOD_SMOOTH')
 
 
-class VIBECUT_PT_tools_print(_ToolsSection, bpy.types.Panel):
-    bl_label = "Print & Articulation"
+class VIBECUT_PT_tools_print(_TabPanel, bpy.types.Panel):
+    bl_label = "Size & Shape"
     bl_idname = "VIBECUT_PT_tools_print"
-    bl_options = {'DEFAULT_CLOSED'}
+    bl_category = "Print"
+    bl_order = 21
     _icon = 'MOD_BUILD'
 
     def draw(self, ctx):
@@ -2297,10 +2302,11 @@ class VIBECUT_PT_tools_print(_ToolsSection, bpy.types.Panel):
         c.operator("vibecut.tool_symmetrize", icon='MOD_MIRROR')
 
 
-class VIBECUT_PT_tools_export(_ToolsSection, bpy.types.Panel):
+class VIBECUT_PT_tools_export(_TabPanel, bpy.types.Panel):
     bl_label = "Print Layout & Export"
-    bl_options = {'DEFAULT_CLOSED'}
     bl_idname = "VIBECUT_PT_tools_export"
+    bl_category = "Print"
+    bl_order = 22
     _icon = 'EXPORT'
 
     def draw(self, ctx):
@@ -2361,10 +2367,12 @@ class VIBECUT_PT_tools_bevel(_ToolsSection, bpy.types.Panel):
             r.operator("vibecut.auto_bevel", icon='MOD_BEVEL')
 
 
-class VIBECUT_PT_tools_click_collapse(_ToolsSection, bpy.types.Panel):
+class VIBECUT_PT_tools_click_collapse(_TabPanel, bpy.types.Panel):
     bl_label = "Click Collapse"
     bl_options = {'DEFAULT_CLOSED'}
     bl_idname = "VIBECUT_PT_tools_click_collapse"
+    bl_category = "Quick"
+    bl_order = 33
     _icon = 'AUTOMERGE_ON'
 
     def draw(self, ctx):
@@ -2390,8 +2398,6 @@ class VIBECUT_PT_tools_click_collapse(_ToolsSection, bpy.types.Panel):
 class VIBECUT_PT_tools_round(_ToolsSection, bpy.types.Panel):
     bl_label = "Round & Thin"
     bl_idname = "VIBECUT_PT_tools_round"
-    bl_parent_id = "VIBECUT_PT_more"
-    bl_order = 5
     bl_options = {'DEFAULT_CLOSED'}
     _icon = 'SPHERECURVE'
 
@@ -2441,8 +2447,8 @@ class VIBECUT_PT_quick(bpy.types.Panel):
     bl_idname = "VIBECUT_PT_quick"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "VibeCut"
-    bl_order = 50
+    bl_category = "Quick"
+    bl_order = 32
 
     def draw(self, ctx):
         p = _props(ctx)
@@ -2483,20 +2489,6 @@ class VIBECUT_PT_quick(bpy.types.Panel):
         _edit_hint(L, ctx)
 
 
-class VIBECUT_PT_more(bpy.types.Panel):
-    """Less-used tools, folded away"""
-    bl_label = "More..."
-    bl_idname = "VIBECUT_PT_more"
-    bl_space_type = 'VIEW_3D'
-    bl_region_type = 'UI'
-    bl_category = "VibeCut"
-    bl_options = {'DEFAULT_CLOSED'}
-    bl_order = 100
-
-    def draw(self, ctx):
-        pass
-
-
 _classes = (
     VIBECUT_OT_prep_new_model, VIBECUT_OT_print_check,
     VIBECUT_OT_tool_apply, VIBECUT_OT_tool_merge, VIBECUT_OT_tool_loose,
@@ -2514,8 +2506,7 @@ _classes = (
     VIBECUT_PT_tools, VIBECUT_PT_tools_cleanup, VIBECUT_PT_tools_quads,
     VIBECUT_PT_tools_print, VIBECUT_PT_tools_export, VIBECUT_PT_tools_bevel,
     VIBECUT_PT_tools_click_collapse, VIBECUT_PT_tools_flat,
-    VIBECUT_PT_quick, VIBECUT_PT_more,
-    VIBECUT_PT_tools_round,
+    VIBECUT_PT_tools_round, VIBECUT_PT_quick,
 )
 
 

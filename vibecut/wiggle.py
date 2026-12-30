@@ -275,7 +275,7 @@ def cut(model, scene):
     co, tri = tools.world_triangles(model)
     weld = tools._open_edge_count(tri) > 0
     if weld and tools._open_edge_count(tools._welded(co, tri)[0]):
-        raise RuntimeError("The model has holes. Run Prep New Model first (top of the Tools panel)")
+        raise RuntimeError("The model has holes. Run Prep New Model first (top of the Clean tab)")
     before = len(tools.split_bodies(co, tri)[0])
     V, T, up = [], [], 0
     for o in obs:
@@ -303,7 +303,7 @@ def cut(model, scene):
     finally:
         bpy.data.meshes.remove(tool)
     if ob is None:
-        raise RuntimeError("The cut did not work on this model. Run Prep New Model first (top of the Tools panel)")
+        raise RuntimeError("The cut did not work on this model. Run Prep New Model first (top of the Clean tab)")
     seg = np.zeros(len(c2), np.int32)
     for k, t in enumerate(links):
         seg[t.ravel()] = k
@@ -477,8 +477,8 @@ def placed_text(m, obs, asked, scene):
 
 def _size_text(big):
     if big > 400 or big < 25:
-        return ["The model is %.0f mm long. Scale it to the size you will print first (Tools > Print & "
-                "Articulation)." % big]
+        return ["The model is %.0f mm long. Scale it to the size you will print first (Print tab > Size & "
+                "Shape)." % big]
     return []
 
 
@@ -732,7 +732,8 @@ class VIBECUT_PT_wiggle(bpy.types.Panel):
     bl_idname = "VIBECUT_PT_wiggle"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "VibeCut"
+    bl_category = "Cut"
+    bl_order = 12
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, ctx):

@@ -2238,6 +2238,8 @@ def main():
         run_fin_cases(results)
     elif os.environ.get("VC_ONLY") == "wiggle":
         run_wiggle_cases(results)
+    elif os.environ.get("VC_ONLY") == "quick":
+        run_quick_cases(results)
     elif os.environ.get("VC_ONLY") == "supports":
         for run in (run_support_cases, run_scale_guard_case, run_dense_proxy_case, run_pins_case,
                     run_heatmap_case, run_inverted_normals_case, run_clear_cases):
@@ -2266,6 +2268,11 @@ def run_wiggle_cases(results):
     cases.run(results)
 
 
+def run_quick_cases(results):
+    cases = _load("vibecut_quick_cases", os.path.join(HERE, "quick_cases.py"))
+    cases.run(results)
+
+
 def _run_all(results):
     run_split_cases(results)
     run_support_cases(results)
@@ -2287,6 +2294,7 @@ def _run_all(results):
     run_hinge_cases(results)
     run_fin_cases(results)
     run_wiggle_cases(results)
+    run_quick_cases(results)
 
 
 def _finish(results):

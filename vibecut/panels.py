@@ -10,7 +10,8 @@ class VIBECUT_PT_cutter(bpy.types.Panel):
     bl_idname      = "VIBECUT_PT_cutter"
     bl_space_type  = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category    = "VibeCut"
+    bl_category    = "Cut"
+    bl_order = 13
     bl_options     = {'DEFAULT_CLOSED'}
 
     def draw(self, ctx):
@@ -137,13 +138,12 @@ class VIBECUT_OT_do_back(bpy.types.Operator):
 
 
 class VIBECUT_PT_joint(bpy.types.Panel):
-    bl_label       = "Joint"
+    bl_label       = "Joint for the Ring Cutter"
     bl_idname      = "VIBECUT_PT_joint"
     bl_space_type  = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category    = "VibeCut"
-    bl_parent_id   = "VIBECUT_PT_more"
-    bl_order       = 4
+    bl_category    = "Cut"
+    bl_order = 14
     bl_options     = {'DEFAULT_CLOSED'}
 
     def draw(self, ctx):
@@ -495,7 +495,8 @@ class VIBECUT_PT_align(bpy.types.Panel):
     bl_idname      = "VIBECUT_PT_align"
     bl_space_type  = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category    = "VibeCut"
+    bl_category    = "Print"
+    bl_order = 23
     bl_options     = {'DEFAULT_CLOSED'}
 
     def draw(self, ctx):

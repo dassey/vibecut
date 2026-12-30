@@ -919,7 +919,7 @@ def cut_finish(context, ob, job, res):
     LAST["res"] = res
     if not res["parts"]:
         return [], " ".join(res.get("warnings") or []) or (
-            "The cut made no pieces. Is the model closed? Try Tools > Prep New Model first.")
+            "The cut made no pieces. Is the model closed? Try Prep New Model first (Clean tab).")
     made, loose = build_pieces(ob, res, job["pal"])
     LAST["model"], LAST["pal"] = ob.name, job["pal"]
     ob.hide_set(True)
@@ -1285,7 +1285,7 @@ def cut_text(scene, res, loose=()):
         lines.append("Biggest piece: %.0f x %.0f x %.0f mm." % tuple(dims))
         if dims[0] > 400.0:
             lines.append("That is bigger than a printer's bed. If the model is not yet the size "
-                         "you will print, scale it first (Tools > Print & Articulation > Scale "
+                         "you will print, scale it first (Print tab > Size & Shape > Scale "
                          "to Size) and cut again: pegs and gaps are made in mm.")
     if n_leak == 0:
         lines.append("Every piece is closed (watertight).")
@@ -1434,7 +1434,7 @@ def make_strip(context):
     text += {"HINGE": "Join each pair with its pin and keep the one that turns freely without wobble.",
              "MAGNET": "Try your magnet in each hole and keep the one it just pushes into.",
              }.get(kind, "Try the loose part in each hole and keep the one that feels right.")
-    return made, text + " Then type that number into Gap above. Export it with Tools > Export Each Piece as STL."
+    return made, text + " Then type that number into Gap above. Export it with Print tab > Export Each Piece as STL."
 
 
 def set_explode(scene, factor):
@@ -1606,7 +1606,7 @@ class VIBECUT_OT_as_scan(bpy.types.Operator):
         co, tri, tp = tri_arrays(ob)
         if len(tri) > MAX_FACES:
             self.report({'ERROR'}, "Too many faces (%s). Reduce the model below %s first "
-                        "(Tools > Reduce Faces)." % (format(len(tri), ","), format(MAX_FACES, ",")))
+                        "(Clean tab > Reduce Faces)." % (format(len(tri), ","), format(MAX_FACES, ",")))
             return {'CANCELLED'}
         self._ob_name = ob.name
         self._n_poly = len(ob.data.polygons)
@@ -2473,7 +2473,8 @@ class VIBECUT_PT_autosplit(bpy.types.Panel):
     bl_idname = "VIBECUT_PT_autosplit"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "VibeCut"
+    bl_category = "Cut"
+    bl_order = 11
 
     def draw_header(self, ctx):
         self.layout.label(icon='MOD_EXPLODE')

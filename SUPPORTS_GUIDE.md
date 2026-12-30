@@ -67,8 +67,8 @@ bulletproof and lets the slicer trim them).
 
 ## Daily use (three clicks)
 
-1. Click your model. Open the N-panel (press **N**) → **VibeCut** tab →
-   **More...** → **Supports**.
+1. Click your model. Open the N-panel (press **N**) → **Print** tab →
+   **Supports**.
 2. Pick your **Printer** and **Material** at the top (defaults: X1
    Carbon, PLA). Leave **Support Style** on Twist-off Pins.
 3. Click **Generate Supports**.

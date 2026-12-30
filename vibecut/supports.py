@@ -3776,9 +3776,8 @@ class VIBECUT_PT_supports(bpy.types.Panel):
     bl_idname = "VIBECUT_PT_supports"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "VibeCut"
-    bl_parent_id = "VIBECUT_PT_more"
-    bl_order = 2
+    bl_category = "Print"
+    bl_order = 24
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, ctx):

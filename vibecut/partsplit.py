@@ -2103,7 +2103,7 @@ def split_mesh(V, T, L, opts=None, progress=None):
         solid = Solid(V, T)
     if n_open:
         warnings.append("The model has %d open edges (holes). Pieces stay open "
-                        "there: run Tools > Prep New Model first." % n_open)
+                        "there: run Clean tab > Prep New Model first." % n_open)
 
     labels = np.unique(L)
     part_area = np.bincount(L, weights=area, minlength=int(L.max()) + 1)

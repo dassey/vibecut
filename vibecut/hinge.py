@@ -732,7 +732,7 @@ def build_knuckle_hinge(ob, center, axis, half_len, cut_r, opts=None,
     if max(dims) > 400:
         log.append("WARNING: model is %.0f mm - bigger than any Bambu bed. "
                    "Hinge sizes are real mm: scale to print size FIRST "
-                   "(Tools > Scale to Size)." % max(dims))
+                   "(Print tab > Scale to Size)." % max(dims))
 
     base_me = ob.data.copy()
     base_me.transform(ob.matrix_world)
@@ -1312,9 +1312,8 @@ class VIBECUT_PT_hinge(bpy.types.Panel):
     bl_idname = "VIBECUT_PT_hinge"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "VibeCut"
-    bl_parent_id = "VIBECUT_PT_more"
-    bl_order = 1
+    bl_category = "Cut"
+    bl_order = 15
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, ctx):

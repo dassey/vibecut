@@ -242,9 +242,8 @@ class VIBECUT_PT_auto_detect(bpy.types.Panel):
     bl_idname      = "VIBECUT_PT_auto_detect"
     bl_space_type  = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category    = "VibeCut"
-    bl_parent_id   = "VIBECUT_PT_more"
-    bl_order       = 3
+    bl_category    = "Cut"
+    bl_order = 16
     bl_options     = {'DEFAULT_CLOSED'}
 
     def draw(self, ctx):

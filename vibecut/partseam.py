@@ -1873,7 +1873,7 @@ def split_seams(V, T, L, opts=None, progress=None):
 
     if left_open:
         return none("The model is not closed (%d bad edges), so it cannot be cut cleanly. Run "
-                    "Tools > Prep New Model first, or use Cut Style: Keep the Mesh." % left_open)
+                    "Clean tab > Prep New Model first, or use Cut Style: Keep the Mesh." % left_open)
 
     least = float(o["least"])
     V0, T0, Lc, kept, fused, lost = fuse_bodies(V0, T0, Lc, kept, least)

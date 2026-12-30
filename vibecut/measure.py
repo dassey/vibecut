@@ -1731,8 +1731,8 @@ class VIBECUT_PT_quick_measure(bpy.types.Panel):
     bl_idname = "VIBECUT_PT_quick_measure"
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'UI'
-    bl_category = "VibeCut"
-    bl_parent_id = "VIBECUT_PT_quick"
+    bl_category = "Quick"
+    bl_order = 34
 
     def draw_header(self, ctx):
         self.layout.label(icon='DRIVER_DISTANCE')

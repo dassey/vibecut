@@ -75,7 +75,7 @@ def figure():
     return ob
 
 
-def open_tab(name="VibeCut"):
+def open_tab(name="Cut"):
     wm, win, area, region = env()
     ui = next(r for r in area.regions if r.type == 'UI')
     x = ui.x + ui.width - 9

@@ -1,9 +1,9 @@
 bl_info = {
     "name":        "VibeCut - Articulated Print Prep",
     "author":      "DIY",
-    "version":     (1, 0, 0, 53),
+    "version":     (1, 0, 0, 54),
     "blender":     (5, 1, 0),
-    "location":    "View3D > N-Panel > VibeCut",
+    "location":    "View3D > N-Panel > Clean, Cut, Print, Quick",
     "description": "Prepare organic meshes for articulated 3D printing with ball and socket joints",
     "category":    "Mesh",
 }
@@ -13,7 +13,7 @@ from . import (geometry, placement_tool, panels, joints, gizmos,
                detection, geodesic, supports, mesh_tools, auto_detect,
                tools, click_collapse, hinge, measure,
                partscan, partsplit, partline, parttidy, partfoot, partjoint,
-               partseam, autosplit, finshape, fins, wigglejoint, wiggle)
+               partseam, autosplit, finshape, fins, wigglejoint, wiggle, quickbar)
 
 def _reload_modules():
     import importlib
@@ -43,6 +43,7 @@ def _reload_modules():
     importlib.reload(fins)
     importlib.reload(wigglejoint)
     importlib.reload(wiggle)
+    importlib.reload(quickbar)
 
 if "bpy" in dir():
     _reload_modules()
@@ -85,9 +86,11 @@ def register():
     auto_detect.register()
     click_collapse.register()
     measure.register()
+    quickbar.register()
 
 def unregister():
     _scrub_depsgraph_handler()
+    quickbar.unregister()
     measure.unregister()
     click_collapse.unregister()
     auto_detect.unregister()
